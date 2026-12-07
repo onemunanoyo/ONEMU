@@ -44,6 +44,9 @@ concurrency:
   group: snapshot-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  GIT_DEFAULT_HASH: sha256
+
 jobs:
   snapshot:
     name: ${{ matrix.os }}
@@ -62,7 +65,7 @@ jobs:
           - os: windows-2022
             timeout_scale: 2
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5

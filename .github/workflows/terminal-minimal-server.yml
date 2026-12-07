@@ -28,6 +28,9 @@ on:
 permissions:
   contents: read
 
+env:
+  GIT_DEFAULT_HASH: sha256
+
 jobs:
   fake-engine:
     name: Linux / runtime requirements only

@@ -67,6 +67,9 @@ concurrency:
   group: checks-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  GIT_DEFAULT_HASH: sha256
+
 jobs:
   linux:
     name: Linux / ${{ matrix.name }}
@@ -84,7 +87,7 @@ jobs:
           - { name: app-mode install gate, only: app-gate }
           - { name: host typecheck + test + build, only: "host-typecheck,host-test,host-build" }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -131,7 +134,7 @@ jobs:
           - { name: app-mode install gate, only: app-gate }
           - { name: host typecheck + test + build, only: "host-typecheck,host-test,host-build" }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -191,7 +194,7 @@ jobs:
           - { name: Python terminal/tools/, only: py-tools }
           - { name: host typecheck + test + build, only: "host-typecheck,host-test,host-build" }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
