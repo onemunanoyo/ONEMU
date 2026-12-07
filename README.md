@@ -18,10 +18,11 @@ Measured on **Windows 11 x64 / NVIDIA RTX 5060 (8 GB VRAM, `sm_120`) / 32 GB Sys
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | **Stock Strata (`ram`)** | **262,144 (262K)** | 1.99 GiB | 19.92 GiB (100% RAM) | 512 (1009 MiB) | **89.45 tok/s** | **82.99 tok/s** | **81.38 tok/s** | **68.58 tok/s** *(262K cap)* |
 | **MFlashKV (`ssd`, L2=512M)** | **262,144 (262K)** | **0.50 GiB** | **19.92 GiB (100% RAM)** | **543** (1071 MiB) | **90.46 tok/s** | **68.00 tok/s** | **72.05 tok/s** | **23.28 tok/s** *(4.1× overflow)* |
+| **MFlashKV (`ssd`, L2=2.0G)** | **262,144 (262K)** | **2.00 GiB** | **19.92 GiB (100% RAM)** | **543** (1071 MiB) | **90.15 tok/s** | **70.49 tok/s** | **97.17 tok/s** | **65.78 tok/s** *(L2 hit 99.6%)* |
 | **Stock Strata (`ram`)** | **1,048,576 (1M)** | **7.97 GiB** (+1G MTP) | **0 GiB (SSD spill!)** | **0** | **3.11 tok/s** | *(~1 hr prefill)* | *(impractical)* | *(impractical)* |
 | **MFlashKV (`ssd`, L2=512M)** | **1,048,576 (1M)** | **0.50 GiB** | **19.92 GiB (100% RAM)** | **64** (128 MiB) | **83.68 tok/s** | **76.96 tok/s** | **53.94 tok/s** | — |
-| **MFlashKV (`ssd`, L2=1.5G)** | **1,048,576 (1M)** | **1.50 GiB** | **19.92 GiB (100% RAM)** | **62** (124 MiB) | *(~83 tok/s)* | *(~77 tok/s)* | **78.69 tok/s** | **42.85 tok/s** *(NVMe overflow)* |
-| **MFlashKV (`ssd`, L2=2.0G)** | **1,048,576 (1M)** | **2.00 GiB** | **19.92 GiB (100% RAM)** | **60** (119 MiB) | **81.59 tok/s** | *(~77 tok/s)* | *(~79 tok/s)* | **52.46 tok/s** *(L2 hit 99.4%)* |
+| **MFlashKV (`ssd`, L2=1.5G)** | **1,048,576 (1M)** | **1.50 GiB** | **19.92 GiB (100% RAM)** | **62** (124 MiB) | — | — | **78.69 tok/s** | **42.85 tok/s** *(NVMe overflow)* |
+| **MFlashKV (`ssd`, L2=2.0G)** | **1,048,576 (1M)** | **2.00 GiB** | **19.92 GiB (100% RAM)** | **60–66** | **81.59 tok/s** | **57.24 tok/s** | **57.41 tok/s** | **52.46 tok/s** *(L2 hit 99.4%)* |
 
 > **Why this matters**: On a 32 GB RAM machine, requesting `--max-context 1048576` on stock Strata pins 7.97 GiB of KV + ~1 GiB of MTP host backup, starving the 19.92 GiB MoE expert arena (`arena_mib=0`) and collapsing decode from **89.45 → 3.11 tok/s** (reading 49.3 GB from SSD just for 128 tokens at a 64-token prompt). **Jimoto-no-MFlashKV eliminates the 1M RAM cliff completely — 26.9× faster at 1M context (3.11 → 83.68 tok/s)**, holding **97% of Stock 262K's speed at 131K (78.69 vs 81.38 tok/s)** and sustaining **52.46 tok/s at 262K** (`L2=2.0 GiB`, only 54 ms total NVMe overhead) or **42.85 tok/s** (`L2=1.5 GiB`) even while spilling active KV onto NVMe.
 
@@ -34,6 +35,9 @@ Measured on **Windows 11 x64 / NVIDIA RTX 5060 (8 GB VRAM, `sm_120`) / 32 GB Sys
 | **131,072 tok** (2× L2 overflow) | 512 MiB | 505.6 tok/s | **53.94 tok/s** | 79 / 82 (96.3%) | 83.32% | 303.5 ms |
 | **131,072 tok** | **1,536 MiB** | 573.2 tok/s | **78.69 tok/s** | 88 / 90 (97.8%) | 100.00% | 12.2 ms |
 | **262,144 tok (256K)** (2.08 GiB KV > L2) | **1,536 MiB** | 448.7 tok/s | **42.85 tok/s** | 73 / 95 (76.8%) | **92.11%** | **328.8 ms** (2.57 ms/tok) |
+| **64 tok** | **2,048 MiB** | 112.8 tok/s | **81.59 tok/s** | 81 / 81 (100%) | 100.00% | 0.43 ms |
+| **65,536 tok** | **2,048 MiB** | 660.7 tok/s | **57.24 tok/s** | 70 / 83 (84.3%) | 100.00% | 20.2 ms |
+| **131,072 tok** | **2,048 MiB** | 569.8 tok/s | **57.41 tok/s** | 67 / 81 (82.7%) | 100.00% | 22.6 ms |
 | **262,144 tok (256K)** (near-full L2) | **2,048 MiB** | **498.2 tok/s** | **52.46 tok/s** | 66 / 90 (73.3%) | **99.37%** | **54.2 ms** (0.42 ms/tok) |
 
 ### Bit-Exact Verification (`--kv-tier ram` vs `--kv-tier ssd`)
