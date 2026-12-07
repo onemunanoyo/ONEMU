@@ -2,7 +2,7 @@
 
 **Bit-exact 3-tier NVMe KV cache (`VRAM L1 -> Pinned RAM Exact-LRU L2 -> DirectFile NVMe L3`) built on [Strata](https://github.com/Niko1221/Strata), running 35B MoE (`Qwen4-35B-A3B`) at 1M context (`ctx=1,048,576`) with K8V4 + MTP on an 8 GB VRAM GPU.**
 
-> 🇯🇵 **日本語概要**: RTX 5060（8 GB VRAM）＋ 32 GB RAM の一般的なコンシューマ PC で、35B MoE モデルを **1M コンテキスト確保・高精度 K8V4 KV キャッシュ・MTP 投機デコード有効** のまま **RAM 版と 100% ビット完全一致** で動かすための MFlashKV 風 3 階層 NVMe KV ページャ実装です。131K で **78.7 tok/s**、256K で **52.5 tok/s**（L2=2.0 GiB）／**42.9 tok/s**（L2=1.5 GiB・NVMe オーバーフロー時）を実測しています。
+> 🇯🇵 **日本語概要**: RTX 5060（8 GB VRAM）＋ 32 GB RAM の一般的なコンシューマ PC で、35B MoE モデルを **フル 1M コンテキスト（`1,048,000` トークン完走）・高精度 K8V4 KV キャッシュ・MTP 投機デコード有効** のまま **RAM 版と 100% ビット完全一致** で動かすための MFlashKV 風 3 階層 NVMe KV ページャ実装です。`--kv-cache-mb auto` で **256K＝55.5 tok/s、512K＝37.4 tok/s、768K＝32.2 tok/s、フル 1M（1,048,000 tok・8.12 GiB KV）＝19.8 tok/s** をゼロエラーで実測しています。
 >
 > Upstream Strata documentation is preserved at [docs/STRATA_UPSTREAM_README.md](docs/STRATA_UPSTREAM_README.md).
 
@@ -25,6 +25,21 @@ Measured on **Windows 11 x64 / NVIDIA RTX 5060 (8 GB VRAM, `sm_120`) / 32 GB Sys
 | **MFlashKV (`ssd`, L2=2.0G)** | **1,048,576 (1M)** | **2.00 GiB** | **19.92 GiB (100% RAM)** | **60–66** | **81.59 tok/s** | **57.24 tok/s** | **57.41 tok/s** | **52.46 tok/s** *(L2 hit 99.4%)* |
 
 > **Why this matters**: On a 32 GB RAM machine, requesting `--max-context 1048576` on stock Strata pins 7.97 GiB of KV + ~1 GiB of MTP host backup, starving the 19.92 GiB MoE expert arena (`arena_mib=0`) and collapsing decode from **89.45 → 3.11 tok/s** (reading 49.3 GB from SSD just for 128 tokens at a 64-token prompt). **Jimoto-no-MFlashKV eliminates the 1M RAM cliff completely — 26.9× faster at 1M context (3.11 → 83.68 tok/s)**, holding **97% of Stock 262K's speed at 131K (78.69 vs 81.38 tok/s)** and sustaining **52.46 tok/s at 262K** (`L2=2.0 GiB`, only 54 ms total NVMe overhead) or **42.85 tok/s** (`L2=1.5 GiB`) even while spilling active KV onto NVMe.
+
+### Full 0 → 1,048,000 (~1M) Continuous Run (`--kv-cache-mb auto` → `L2 = 2,176 MiB`)
+
+Single continuous session (`--prompt-cache 1 --prompt-cache-every 0`, `--kv k8v4`, `--max-context 1048576`, `arena_mib=20400` 100% RAM-resident MoE, `NVMe=8.12 GiB`, **0 errors / 0 timeouts** all the way to **1,048,128 tokens**):
+
+| Context Depth | Live KV Size | Segment Prefill | Cumulative Prefill | **Decode (pure)** | MTP Accepted | Decode L2 Hit | Decode NVMe (`submit+wait`) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| **65,536 (64K)** | 0.51 GiB | **659.3 tok/s** | 1.7 min | **56.57 tok/s** | 69 / 90 (76.7%) | **100.00%** | 19.9 ms (0.16 ms/tok) |
+| **131,072 (128K)** | 1.02 GiB | **503.2 tok/s** | 3.8 min | **55.54 tok/s** | 76 / 91 (83.5%) | **100.00%** | 19.3 ms (0.15 ms/tok) |
+| **262,144 (256K)** | 2.03 GiB | **454.7 tok/s** | 8.6 min | **55.49 tok/s** | 80 / 104 (76.9%) | **100.00%** | 22.9 ms (0.18 ms/tok) |
+| **524,288 (512K)** | 4.06 GiB (2× L2) | **236.6 tok/s** | 27.1 min | **37.36 tok/s** | 96 / 141 (68.1%) | **80.17%** | **648.0 ms** (5.06 ms/tok) |
+| **786,432 (768K)** | 6.09 GiB (3× L2) | **167.1 tok/s** | 53.2 min | **32.22 tok/s** | 93 / 146 (63.7%) | **77.74%** | **765.8 ms** (5.98 ms/tok) |
+| **1,048,000 (~1M)** | **8.12 GiB (4× L2)** | **123.3 tok/s** | **88.6 min** | **19.82 tok/s** | 83 / 137 (60.6%) | **70.45%** | **1,187.8 ms** (9.28 ms/tok) |
+
+> Even at **1,048,000 tokens** (8.12 GiB active K8V4 KV cache = 4× L2 capacity) on an **8 GB VRAM RTX 5060**, decode stays at **19.82 tok/s** — **6.4× faster** than Stock Strata 1M at just 64 tokens (3.11 tok/s) — with NVMe I/O accounting for only 18.4% of decode time (`1,187.8 ms / 6,459.3 ms`).
 
 ### Detailed 1M-Context K8V4 Curve & NVMe Breakdown (`--max-context 1048576`)
 
