@@ -9,7 +9,7 @@
     -Ple    "path\to\model-00002-of-00002.gguf" `
     -Profile "path\to\expert-profile-40x256.bin" `
     -Mtp    "path\to\mtp-rt-dec7-iq4nl" `
-    -KvCacheMb 2048
+    -KvCacheMb auto
 #>
 [CmdletBinding()]
 param(
@@ -22,7 +22,7 @@ param(
     [ValidateSet("k8v4", "q4_0", "int8", "fp16")][string]$Kv = "k8v4",
     [int]$MaxContext = 1048576,
     [int]$KvResident = 4096,
-    [int]$KvCacheMb = 2048,
+    [string]$KvCacheMb = "auto",
     [string]$SsdPath = "",
     [string]$Prefill = "512",
     [int]$VramReserveMib = 1536,
@@ -101,6 +101,6 @@ if ($ExtraArgs.Count -gt 0) {
 }
 
 Write-Host "[MFlashKV] Launching $Exe" -ForegroundColor Cyan
-Write-Host "[MFlashKV] ctx=$MaxContext kv=$Kv L1=$KvResident L2=${KvCacheMb}MiB prefill=$Prefill ssd=$SsdPath" -ForegroundColor Cyan
+Write-Host "[MFlashKV] ctx=$MaxContext kv=$Kv L1=$KvResident L2=$KvCacheMb prefill=$Prefill ssd=$SsdPath" -ForegroundColor Cyan
 & $Exe @cliArgs
 exit $LASTEXITCODE

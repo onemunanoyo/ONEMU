@@ -905,4 +905,40 @@ void KvSsdTier::wait_io_idle(uint32_t timeout_ms) {
     g_kv_ssd_io_sleepers.fetch_sub(1, std::memory_order_relaxed);
 }
 
+uint64_t KvSsdTier::choose_auto_l2_mib(uint64_t full_kv_bytes,
+                                       uint64_t avail_ram_bytes,
+                                       uint64_t expert_arena_bytes) {
+    constexpr uint64_t kMiB = 1ull << 20;
+    constexpr uint64_t kQuantumMiB = 64;
+    constexpr uint64_t kMinMiB = 256;
+    constexpr uint64_t kFallbackMiB = 512;
+    constexpr uint64_t kMaxAutoMiB = 4096;
+
+    uint64_t headroom_mib = 3072; // 3.0 GiB OS + CUDA + Strata pin-reserve headroom
+    if (const char* env_h = std::getenv("STRATA_KV_CACHE_HEADROOM_MIB")) {
+        const long long v = std::atoll(env_h);
+        if (v >= 256 && v <= 65536) headroom_mib = (uint64_t) v;
+    }
+    const uint64_t headroom_bytes = headroom_mib * kMiB;
+
+    const uint64_t full_mib = full_kv_bytes > 0
+        ? (((full_kv_bytes + kQuantumMiB * kMiB - 1) / (kQuantumMiB * kMiB)) * kQuantumMiB)
+        : kFallbackMiB;
+    const uint64_t upper_mib = std::max<uint64_t>(kMinMiB, std::min<uint64_t>(full_mib, kMaxAutoMiB));
+
+    if (avail_ram_bytes == 0) {
+        return std::min<uint64_t>(kFallbackMiB, upper_mib);
+    }
+
+    const uint64_t reserved = expert_arena_bytes + headroom_bytes;
+    if (avail_ram_bytes <= reserved) {
+        const uint64_t compact = avail_ram_bytes >= (4096ull * kMiB) ? kFallbackMiB : kMinMiB;
+        return std::min<uint64_t>(compact, upper_mib);
+    }
+
+    const uint64_t spare_mib = (avail_ram_bytes - reserved) / kMiB;
+    const uint64_t aligned_mib = (spare_mib / kQuantumMiB) * kQuantumMiB;
+    return std::clamp<uint64_t>(aligned_mib, kMinMiB, upper_mib);
+}
+
 }  // namespace strata::core

@@ -45,7 +45,7 @@ Measured on **Windows 11 x64 / NVIDIA RTX 5060 (8 GB VRAM, `sm_120`) / 32 GB Sys
 Tested under forced heavy NVMe thrashing (`--kv-resident 4096`, `--kv-cache-mb 32`, `--pcie-frac 0`, 2 consecutive requests in `--serve`, `STRATA_KV_SSD_VERIFY=1` FNV-1a round-trip CRC):
 - **`k8v4`**: **128 / 128 tokens 100% bit-exact** (29,933 NVMe reads, 3,120 QD=32 writes, 12 partial-superpage RMW reads, **0 CRC errors**)
 - **`q4_0`**: **128 / 128 tokens 100% bit-exact**
-- **CPU + NVMe unit test (`kv_ssd_tier_test`)**: Suite 1 (`Q4_0` 120/120 PASS) + Suite 2 (`K8V4` SoA→AoS planes, QD=32 eviction, partial-superpage RMW, `prepare_write_all_layers`, isolated `reset_layer`: 64/64 PASS)
+- **CPU + NVMe unit test (`kv_ssd_tier_test`)**: Suite 1 (`Q4_0` 120/120 PASS) + Suite 2 (`K8V4` SoA→AoS planes, QD=32 eviction, partial-superpage RMW, `prepare_write_all_layers`, isolated `reset_layer`: 64/64 PASS) + Suite 3 (deterministic `--kv-cache-mb auto` sizing across 6 RAM/context regimes: PASS)
 
 ---
 
@@ -124,10 +124,10 @@ python .\terminal\tools\qwen4_mtp_rt.py `
   -Ple     "path\to\model-00002-of-00002.gguf" `
   -Profile "path\to\expert-profile-40x256.bin" `
   -Mtp     ".\mtp-rt-dec7-iq4nl" `
-  -KvCacheMb 2048
+  -KvCacheMb auto
 ```
 
-> **Tip**: Always keep `-Prefill 512` (the script default) on 8 GB GPUs at 1M context; `--prefill auto` selects larger chunks that can spill into WDDM shared memory. On 32 GB RAM hosts, `-KvCacheMb 2048` is the sweet spot (lower to `1536` if other apps consume extra RAM).
+> **Tip**: Always keep `-Prefill 512` (the script default) on 8 GB GPUs at 1M context; `--prefill auto` selects larger chunks that can spill into WDDM shared memory. `-KvCacheMb auto` (the default) deterministically sizes L2 from `available_RAM - MoE_arena - 3.0 GiB headroom` (capped by full-context KV and 4 GiB), e.g. selecting `576 MiB` at 64K (94.4 tok/s) and `~2,176 MiB` at 1M (85.1 tok/s) on 32 GB RAM hosts while guaranteeing the MoE arena stays in RAM.
 
 ### 4. Reproduce Benchmarks & Bit-Exact Parity Yourself
 
@@ -159,11 +159,12 @@ python .\scripts\mflashkv\test_parity.py `
 | Flag | Default | Description |
 |---|---:|---|
 | `--kv-tier ram\|ssd` | `ram` | KV backing store when `--kv-resident` is active. `ssd` uses pinned RAM L2 LRU + DirectFile NVMe L3. |
-| `--kv-cache-mb N` | `512` | Pinned RAM L2 pool size in MiB (recommended `1024–2048` on 32 GB RAM hosts for 1M context). |
+| `--kv-cache-mb N\|auto` | `auto` | Pinned RAM L2 pool size in MiB. `auto` deterministically sizes L2 from `avail_RAM - MoE_arena - headroom` capped by full-context KV and 4,096 MiB (`[256..4096]` MiB, 64 MiB steps). |
 | `--kv-ssd-path PATH` | OS temp file | NVMe backing file path (preallocated dynamically to active QSA layers × context). |
 
-Environment variable:
+Environment variables:
 - `STRATA_KV_SSD_VERIFY=1`: enables FNV-1a checksum verification on every NVMe write/read/RMW round-trip.
+- `STRATA_KV_CACHE_HEADROOM_MIB=N`: overrides the RAM safety reserve (default `3072` MiB) used by `--kv-cache-mb auto`.
 
 ---
 

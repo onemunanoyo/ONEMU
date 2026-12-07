@@ -291,9 +291,11 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 /// resident state).
 void qsa_set_kv_resident(int64_t cells);
 /// MFlashKV-style 3-tier NVMe KV pager (--kv-tier ssd): replaces full-context pinned RAM with a shared
-/// L2 Exact-LRU pinned RAM pool (`l2_mb` MiB) backed by an unbuffered DirectFile NVMe store at `ssd_path`.
+/// L2 Exact-LRU pinned RAM pool (`l2_mb` MiB; 0 = auto) backed by an unbuffered DirectFile NVMe store at `ssd_path`.
 void qsa_set_kv_ssd_tier(bool enabled, const std::string& ssd_path, uint64_t l2_mb, uint32_t pages_per_sp = 16,
                          int max_slots = 1);
+/// Provide host RAM / MoE expert arena budget hints used when `--kv-cache-mb auto` (`l2_mb == 0`).
+void qsa_set_kv_ssd_auto_budget(uint64_t avail_ram_bytes, uint64_t expert_arena_bytes);
 bool qsa_kv_ssd_enabled();
 bool qsa_kv_ssd_io_waiting();
 void qsa_kv_ssd_wait_io_idle(uint32_t timeout_ms);

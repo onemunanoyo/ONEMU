@@ -596,7 +596,9 @@ int64_t g_kv_resident = 0;
 uint64_t g_kv_host_bytes = 0;
 bool g_kv_ssd_enabled = false;
 std::string g_kv_ssd_path;
-uint64_t g_kv_ssd_l2_mb = 512;
+uint64_t g_kv_ssd_l2_mb = 0; // 0 = auto
+uint64_t g_kv_ssd_avail_ram = 0;
+uint64_t g_kv_ssd_arena_bytes = 0;
 uint32_t g_kv_ssd_sp_pages = 16;
 int g_kv_ssd_max_slots = 1;
 KvSsdTier* g_kv_ssd_tier = nullptr;
@@ -864,9 +866,13 @@ int64_t qsa_kv_resident() { return g_kv_resident; }
 void qsa_set_kv_ssd_tier(bool enabled, const std::string& ssd_path, uint64_t l2_mb, uint32_t pages_per_sp, int max_slots) {
     g_kv_ssd_enabled = enabled;
     g_kv_ssd_path = ssd_path;
-    g_kv_ssd_l2_mb = l2_mb > 0 ? l2_mb : 512;
+    g_kv_ssd_l2_mb = l2_mb; // 0 = auto
     g_kv_ssd_sp_pages = pages_per_sp > 0 ? pages_per_sp : 16;
     g_kv_ssd_max_slots = max_slots > 0 ? max_slots : 1;
+}
+void qsa_set_kv_ssd_auto_budget(uint64_t avail_ram_bytes, uint64_t expert_arena_bytes) {
+    g_kv_ssd_avail_ram = avail_ram_bytes;
+    g_kv_ssd_arena_bytes = expert_arena_bytes;
 }
 bool qsa_kv_ssd_enabled() { return g_kv_ssd_enabled; }
 bool qsa_kv_ssd_io_waiting() { return g_kv_ssd_enabled && KvSsdTier::io_waiting(); }
@@ -1087,7 +1093,15 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             kcfg.max_blocks_per_layer = pages;
             kcfg.block_bytes = (uint32_t) strata::kernels::kv_block_bytes(s, qsa_kv_format(st));
             kcfg.pages_per_superpage = g_kv_ssd_sp_pages;
-            kcfg.l2_budget_bytes = g_kv_ssd_l2_mb << 20;
+            const bool auto_l2 = (g_kv_ssd_l2_mb == 0);
+            const uint64_t sp_raw = uint64_t(kcfg.block_bytes) * uint64_t(kcfg.pages_per_superpage);
+            const uint64_t sp_disk = ((sp_raw + 4095ull) / 4096ull) * 4096ull;
+            const uint64_t sp_per_layer = (uint64_t(kcfg.max_blocks_per_layer) + kcfg.pages_per_superpage - 1) / kcfg.pages_per_superpage;
+            const uint64_t full_kv_bytes = uint64_t(kcfg.n_layers) * sp_per_layer * sp_disk;
+            const uint64_t chosen_l2_mb = auto_l2
+                ? KvSsdTier::choose_auto_l2_mib(full_kv_bytes, g_kv_ssd_avail_ram, g_kv_ssd_arena_bytes)
+                : g_kv_ssd_l2_mb;
+            kcfg.l2_budget_bytes = chosen_l2_mb << 20;
             kcfg.ssd_path = g_kv_ssd_path.empty() ? "strata_kv_tier.kv" : g_kv_ssd_path;
             kcfg.alloc_pinned = kv_ssd_alloc_pinned;
             kcfg.free_pinned = kv_ssd_free_pinned;
@@ -1098,15 +1112,30 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                 g_kv_ssd_tier = nullptr;
                 return 0;
             }
-            g_kv_host_bytes += (g_kv_ssd_l2_mb << 20);
+            g_kv_host_bytes += (chosen_l2_mb << 20);
             g_kv_ssd_next_layer = 0;
-            std::fprintf(stderr,
-                         "strata: KvSsdTier: layers=%d block=%u B L2=%llu MiB (%d SP x %u KiB) + NVMe %.2f GiB at %s\n",
-                         kcfg.n_layers, kcfg.block_bytes,
-                         (unsigned long long) g_kv_ssd_l2_mb, g_kv_ssd_tier->num_l2_superpages(),
-                         g_kv_ssd_tier->superpage_disk_bytes() / 1024u,
-                         (double) g_kv_ssd_tier->backing_file_bytes() / 1073741824.0,
-                         kcfg.ssd_path.c_str());
+            if (auto_l2) {
+                std::fprintf(stderr,
+                             "strata: KvSsdTier: layers=%d block=%u B L2=%llu MiB (auto: avail=%.2f GiB, experts=%.2f GiB, full_kv=%.2f GiB) "
+                             "(%d SP x %u KiB) + NVMe %.2f GiB at %s\n",
+                             kcfg.n_layers, kcfg.block_bytes,
+                             (unsigned long long) chosen_l2_mb,
+                             (double) g_kv_ssd_avail_ram / 1073741824.0,
+                             (double) g_kv_ssd_arena_bytes / 1073741824.0,
+                             (double) full_kv_bytes / 1073741824.0,
+                             g_kv_ssd_tier->num_l2_superpages(),
+                             g_kv_ssd_tier->superpage_disk_bytes() / 1024u,
+                             (double) g_kv_ssd_tier->backing_file_bytes() / 1073741824.0,
+                             kcfg.ssd_path.c_str());
+            } else {
+                std::fprintf(stderr,
+                             "strata: KvSsdTier: layers=%d block=%u B L2=%llu MiB (%d SP x %u KiB) + NVMe %.2f GiB at %s\n",
+                             kcfg.n_layers, kcfg.block_bytes,
+                             (unsigned long long) chosen_l2_mb, g_kv_ssd_tier->num_l2_superpages(),
+                             g_kv_ssd_tier->superpage_disk_bytes() / 1024u,
+                             (double) g_kv_ssd_tier->backing_file_bytes() / 1073741824.0,
+                             kcfg.ssd_path.c_str());
+            }
         }
         const int lid = g_kv_ssd_next_layer++;
         if (lid >= g_kv_ssd_tier->num_layers()) {

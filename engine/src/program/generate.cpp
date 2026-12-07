@@ -839,7 +839,7 @@ struct Options {
     bool kv_given = false;             ///< --kv was on the command line (the Metal build says what its int8-only KV does with another value)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     std::string kv_tier = "ram";       ///< MFlashKV-style KV backing tier: ram (default) or ssd
-    uint64_t kv_cache_mb = 512;        ///< L2 pinned RAM pool MiB when --kv-tier ssd
+    uint64_t kv_cache_mb = 0;          ///< L2 pinned RAM pool MiB when --kv-tier ssd (0 = auto)
     std::string kv_ssd_path;           ///< NVMe backing file path when --kv-tier ssd
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
     std::string dump_residual;
@@ -1277,8 +1277,8 @@ void usage() {
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
                  "  --kv-tier ram|ssd    KV backing tier when --kv-resident is active (default: ram). 'ssd' replaces\n"
                  "                       full-context pinned RAM with a fixed pinned RAM L2 LRU pool + DirectFile NVMe L3\n"
-                 "  --kv-cache-mb N      L2 pinned RAM pool size in MiB when --kv-tier ssd (default: 512; recommended\n"
-                 "                       1024-2048 for 1M context on 32 GB RAM hosts)\n"
+                 "  --kv-cache-mb N|auto L2 pinned RAM pool size in MiB when --kv-tier ssd (default: auto, sizes\n"
+                 "                       deterministically from available RAM minus MoE arena and requested context)\n"
                  "  --kv-ssd-path PATH   NVMe backing file path when --kv-tier ssd (default: temp file)\n"
                  "  --kv-grow            the K/V takes VRAM only for the cells the requests reach and the expert\n"
                  "                       cache holds the rest, giving slots back as the context grows (one GPU, with\n"
@@ -4084,7 +4084,10 @@ int main(int argc, char** argv) {
         else if (a == "--kv") { o.kv = next("--kv"); o.kv_given = true; }
         else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
         else if (a == "--kv-tier") o.kv_tier = next("--kv-tier");
-        else if (a == "--kv-cache-mb") o.kv_cache_mb = (uint64_t) std::atoll(next("--kv-cache-mb"));
+        else if (a == "--kv-cache-mb") {
+            const std::string v = next("--kv-cache-mb");
+            o.kv_cache_mb = (v == "auto") ? 0 : (uint64_t) std::atoll(v.c_str());
+        }
         else if (a == "--kv-ssd-path") o.kv_ssd_path = next("--kv-ssd-path");
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
@@ -5652,6 +5655,11 @@ int main(int argc, char** argv) {
         // anything is allocated: an unsupported down type used to exit from inside the first verify window, and
         // an unsupported dequant type left the prompt path's fp16 buffer unwritten.
         const auto& lay = strata::kernels::cpu::expert_layout();
+        if (o.kv_tier == "ssd") {
+            strata::core::detail::HostMemory hm;
+            const uint64_t avail_ram = strata::core::detail::host_available_memory(hm) ? hm.available : 0;
+            strata::core::qsa_set_kv_ssd_auto_budget(avail_ram, (uint64_t) lay.total);
+        }
         for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
             const auto& f = lay.fmt[(size_t) l];
             if (!strata::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)) {

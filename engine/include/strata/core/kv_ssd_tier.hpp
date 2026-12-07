@@ -119,6 +119,13 @@ public:
     static bool io_waiting();
     // Sleep on a condition variable until active blocking DirectFile I/O finishes (or timeout_ms elapses).
     static void wait_io_idle(uint32_t timeout_ms);
+    // Deterministic L2 pinned-RAM sizing for `--kv-cache-mb auto`:
+    //   - Never exceeds the full context KV size (rounded up to 64 MiB) or 4,096 MiB auto cap.
+    //   - Reserves expert_arena_bytes + OS/CUDA headroom so MoE experts stay resident in RAM.
+    //   - Clamps to [256, 4096] MiB on 64 MiB boundaries.
+    static uint64_t choose_auto_l2_mib(uint64_t full_kv_bytes,
+                                       uint64_t avail_ram_bytes,
+                                       uint64_t expert_arena_bytes);
 
 private:
     struct Impl;

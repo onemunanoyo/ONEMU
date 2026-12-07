@@ -229,6 +229,31 @@ void test_k8v4_planes_rmw_pinning_reset(const std::string& dir) {
     std::filesystem::remove(path);
 }
 
+void test_auto_l2_sizing() {
+    std::printf("=== [Suite 3] Deterministic --kv-cache-mb auto Sizing Across RAM & Context Regimes ===\n");
+    constexpr uint64_t GiB = 1ull << 30;
+    constexpr uint64_t MiB = 1ull << 20;
+    const uint64_t moe_35b = uint64_t(19.92 * double(GiB));
+
+    // 1. 32 GB host (24.5 GiB avail) + 35B MoE: small contexts never over-allocate L2
+    assert(KvSsdTier::choose_auto_l2_mib(520 * MiB, uint64_t(24.5 * double(GiB)), moe_35b) == 576);
+    assert(KvSsdTier::choose_auto_l2_mib(1040 * MiB, uint64_t(24.5 * double(GiB)), moe_35b) == 1088);
+    // 2. 32 GB host (24.5 GiB avail) + 35B MoE + 1M K8V4 (8.12 GiB): clamps safely in 1.5-2.0 GiB sweet spot
+    const uint64_t l2_32g_1m = KvSsdTier::choose_auto_l2_mib(uint64_t(8.12 * double(GiB)), uint64_t(24.5 * double(GiB)), moe_35b);
+    assert(l2_32g_1m >= 1536 && l2_32g_1m <= 2048);
+    // 3. Crowded 32 GB host (21.5 GiB avail) + 35B MoE: drops to compact 512 MiB so MoE arena never spills
+    assert(KvSsdTier::choose_auto_l2_mib(uint64_t(8.12 * double(GiB)), uint64_t(21.5 * double(GiB)), moe_35b) == 512);
+    // 4. Very tight RAM (3 GiB avail): clamps to 256 MiB floor
+    assert(KvSsdTier::choose_auto_l2_mib(uint64_t(8.12 * double(GiB)), 3 * GiB, moe_35b) == 256);
+    // 5. 64 GB host (54 GiB avail) + 35B MoE + 1M K8V4: scales up to 4096 MiB auto cap
+    assert(KvSsdTier::choose_auto_l2_mib(uint64_t(8.12 * double(GiB)), 54 * GiB, moe_35b) == 4096);
+    // 6. Unknown host RAM (0): safe 512 MiB fallback
+    assert(KvSsdTier::choose_auto_l2_mib(uint64_t(8.12 * double(GiB)), 0, moe_35b) == 512);
+
+    std::printf("PASS: choose_auto_l2_mib verified across 6 RAM/context regimes (32G/1M=%llu MiB, 64G/1M=4096 MiB)\n\n",
+                (unsigned long long) l2_32g_1m);
+}
+
 void bench_1m_qwen4_trace(const std::string& dir, uint32_t pages_per_sp, uint64_t l2_mib) {
     const std::string path = (std::filesystem::path(dir) / "qwen4_1m_q4.kv").string();
     KvSsdConfig cfg;
@@ -383,6 +408,7 @@ int main() {
 
     test_bit_exact_and_lru(bench_dir);
     test_k8v4_planes_rmw_pinning_reset(bench_dir);
+    test_auto_l2_sizing();
     bench_1m_qwen4_trace(bench_dir, 16, 512);  // M=16 (36 KiB), 512 MiB L2
     bench_1m_qwen4_trace(bench_dir, 32, 512);  // M=32 (72 KiB), 512 MiB L2
     bench_1m_qwen4_trace(bench_dir, 16, 1024); // M=16 (36 KiB), 1024 MiB L2
