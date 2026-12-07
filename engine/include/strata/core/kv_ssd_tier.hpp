@@ -36,6 +36,7 @@ struct KvSsdConfig {
     bool (*fault_on_submit)(void* ctx, bool is_write, int layer, int32_t sp_id) = nullptr;
     void (*fault_on_completion)(void* ctx, bool is_write, int layer, int32_t slot_id, uint32_t* bytes, bool* ok) = nullptr;
     bool (*fault_on_wait_empty)(void* ctx) = nullptr;
+    bool (*fault_on_cancel_timeout)(void* ctx) = nullptr;
     void* fault_ctx = nullptr;
 };
 
@@ -106,10 +107,8 @@ public:
                              const uint8_t* const* planes, const int64_t* lens, int n_planes,
                              std::string& err);
 
-    // Async unbuffered writeback of a full aligned super-page to SSD.
-    bool write_superpage_async(int layer, int32_t sp_id, const void* src_aligned, std::string& err);
+    // Flush all dirty resident superpages to SSD and wait for every writeback completion.
     bool flush_dirty(std::string& err);
-    bool drain_writes(std::string& err);
 
     // Prefill Tail Warm-up & Sink/Local/Tail pin protection.
     bool warm_from_prefill(int layer, const int32_t* tail_blocks, int n_blocks, std::string& err);

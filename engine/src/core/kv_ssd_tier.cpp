@@ -700,6 +700,13 @@ struct KvSsdTier::Impl {
             quarantine(drain_err.empty() ? "reset_layer could not drain in-flight I/O" : drain_err);
             return;
         }
+        // Retire all pending ownership references for this layer BEFORE clearing the vector,
+        // including slots invalidated by failed reads (whose m.layer is already -1).
+        for (const PendingSlot& ps : pending_layer_slots[size_t(layer)]) {
+            if (ps.sid >= 0 && ps.sid < n_l2_slots && slots[ps.sid].io_epoch == ps.epoch) {
+                if (slots[ps.sid].transient_pins > 0) --slots[ps.sid].transient_pins;
+            }
+        }
         pending_layer_slots[size_t(layer)].clear();
         active_write_slots.erase(
             std::remove_if(active_write_slots.begin(), active_write_slots.end(),
@@ -849,6 +856,9 @@ void KvSsdTier::shutdown() {
     if (impl_->file.is_open()) {
         if (!impl_->quarantined) {
             impl_->drain_all_io(ignored);
+        }
+        if (impl_->cfg.fault_on_cancel_timeout != nullptr && impl_->cfg.fault_on_cancel_timeout(impl_->cfg.fault_ctx)) {
+            impl_->file.set_test_force_cancel_timeout(true);
         }
         // Explicitly cancel and wait for all kernel overlapped/blocking I/O before freeing DMA buffers.
         io_settled = impl_->file.cancel_and_drain(5000);
@@ -1231,21 +1241,6 @@ bool KvSsdTier::write_blocks_planes(int layer, int32_t b0, int32_t count,
     return true;
 }
 
-bool KvSsdTier::write_superpage_async(int layer, int32_t sp_id, const void* src_aligned, std::string& err) {
-    std::lock_guard<std::mutex> lk(impl_->mu);
-    if (!impl_->check_not_quarantined(err)) return false;
-    if (impl_->verify_crc_enabled()) {
-        impl_->dbg_crc[make_sp_key(layer, sp_id)] = Impl::hash_bytes(static_cast<const uint8_t*>(src_aligned), impl_->sp_disk_bytes);
-    }
-    if (!impl_->submit_write_io(layer, sp_id, -1, src_aligned, err)) {
-        return false;
-    }
-    ++impl_->inflight_writes;
-    ++impl_->st.ssd_write_sp;
-    impl_->mark_sp_written(layer, sp_id);
-    return true;
-}
-
 bool KvSsdTier::flush_dirty(std::string& err) {
     std::lock_guard<std::mutex> lk(impl_->mu);
     if (!impl_->check_not_quarantined(err)) return false;
@@ -1277,25 +1272,6 @@ bool KvSsdTier::flush_dirty(std::string& err) {
         }
         ++impl_->st.ssd_write_sp;
     }
-    while (impl_->inflight_writes > 0) {
-        std::string perr;
-        if (!impl_->poll_completions(true, perr)) {
-            if (all_ok) { all_ok = false; first_err = perr; }
-            if (impl_->quarantined) break;
-        }
-    }
-    if (!all_ok) {
-        err = first_err;
-        return false;
-    }
-    return true;
-}
-
-bool KvSsdTier::drain_writes(std::string& err) {
-    std::lock_guard<std::mutex> lk(impl_->mu);
-    if (!impl_->check_not_quarantined(err)) return false;
-    bool all_ok = true;
-    std::string first_err;
     while (impl_->inflight_writes > 0) {
         std::string perr;
         if (!impl_->poll_completions(true, perr)) {

@@ -46,7 +46,11 @@ public:
     /// buffers and OVERLAPPED state are safe to free or reuse.
     bool cancel_and_drain(uint32_t timeout_ms = 5000);
     /// True if a previous cancel_and_drain/close timed out with OS I/O potentially still referencing buffers.
+    /// Once true, this DirectFile instance is terminal and rejects subsequent open/open_rw calls.
     bool has_unsettled_io() const;
+    /// Test-only hook: deterministically forces cancel_and_drain() to take the unsettled-timeout path
+    /// after cancelling OS I/O so timeout/terminal-reopen behavior can be unit-tested without leaking kernel I/O.
+    void set_test_force_cancel_timeout(bool enable);
     void close();
     bool is_open() const;
     uint64_t size() const;

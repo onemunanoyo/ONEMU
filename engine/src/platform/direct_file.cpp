@@ -91,7 +91,8 @@ struct DirectFile::Impl {
     std::deque<Completion> immediate;   // requests that completed without a port packet (EOF) or failed
     std::deque<Pending> queue;          // submitted, not yet issued
     size_t pending_iocp = 0;            // requests currently in ReadFile/WriteFile or queued in kernel IOCP
-    bool unsettled_io = false;          // true if cancel_and_drain timed out with pending_iocp > 0
+    bool unsettled_io = false;          // terminal: true if cancel_and_drain timed out with pending_iocp > 0
+    bool test_force_cancel_timeout = false;
     std::condition_variable cv;
     bool stop = false;
     std::vector<std::thread> pool;
@@ -175,6 +176,10 @@ DirectFile::~DirectFile() {
 
 bool DirectFile::open(const std::string& path, std::string& err) {
     close();
+    if (has_unsettled_io()) {
+        err = "DirectFile: cannot reopen instance with unsettled kernel I/O";
+        return false;
+    }
     const int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
     std::wstring wpath((size_t) (wlen > 0 ? wlen : 1), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wlen);
@@ -215,6 +220,10 @@ bool DirectFile::open(const std::string& path, std::string& err) {
 
 bool DirectFile::open_rw(const std::string& path, uint64_t prealloc_bytes, std::string& err) {
     close();
+    if (has_unsettled_io()) {
+        err = "DirectFile: cannot reopen instance with unsettled kernel I/O";
+        return false;
+    }
     const int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
     std::wstring wpath((size_t) (wlen > 0 ? wlen : 1), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wlen);
@@ -302,7 +311,9 @@ bool DirectFile::cancel_and_drain(uint32_t timeout_ms) {
         }
     }
     std::lock_guard<std::mutex> lk(impl_->mu);
-    impl_->unsettled_io = (impl_->pending_iocp > 0);
+    if (impl_->pending_iocp > 0 || impl_->test_force_cancel_timeout) {
+        impl_->unsettled_io = true;
+    }
     return !impl_->unsettled_io;
 }
 
@@ -311,8 +322,15 @@ bool DirectFile::has_unsettled_io() const {
     return impl_->unsettled_io;
 }
 
+void DirectFile::set_test_force_cancel_timeout(bool enable) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->test_force_cancel_timeout = enable;
+}
+
 void DirectFile::close() {
-    (void) cancel_and_drain(5000);
+    if (impl_->file != INVALID_HANDLE_VALUE || impl_->port != nullptr || !impl_->pool.empty()) {
+        (void) cancel_and_drain(5000);
+    }
     if (impl_->port != nullptr) CloseHandle(impl_->port);
     if (impl_->file != INVALID_HANDLE_VALUE) CloseHandle(impl_->file);
     impl_->port = nullptr;
@@ -359,6 +377,7 @@ bool DirectFile::submit_write(uint64_t offset, const void* buffer, uint32_t leng
 }
 
 int DirectFile::wait(Completion* out, int max, int timeout_ms) {
+    if (max <= 0) return 0;
     int n = 0;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
@@ -390,10 +409,16 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
         c.bytes = entries[i].dwNumberOfBytesTransferred;
         // STATUS_END_OF_FILE (0xC0000011) is a legal short read at the table's last page.
         c.ok = status == 0 || status == 0xC0000011u;
-        out[n++] = c;
         r->in_flight = false;
         impl_->free_reqs.push_back(r);
         if (impl_->pending_iocp > 0) --impl_->pending_iocp;
+        if (n < max) {
+            out[n++] = c;
+        } else {
+            // Wake + immediate entries may have filled `out` to `max`; defer remaining dequeued
+            // IOCP completions to `immediate` so no completion is dropped and `out` is never overrun.
+            impl_->immediate.push_back(c);
+        }
     }
     return n;
 }
@@ -416,6 +441,8 @@ struct DirectFile::Impl {
     std::deque<Pending> queue;
     std::deque<Completion> done;
     bool stop = false;
+    bool unsettled_io = false;
+    bool test_force_cancel_timeout = false;
     std::vector<std::thread> pool;
 
     void worker() {
@@ -453,6 +480,10 @@ DirectFile::~DirectFile() { close(); delete impl_; }
 
 bool DirectFile::open(const std::string& path, std::string& err) {
     close();
+    if (has_unsettled_io()) {
+        err = "DirectFile: cannot reopen instance with unsettled kernel I/O";
+        return false;
+    }
 #if defined(__APPLE__)   // macOS has no O_DIRECT: F_NOCACHE keeps the reads out of the unified buffer cache
     impl_->fd = ::open(path.c_str(), O_RDONLY);
     if (impl_->fd >= 0 && fcntl(impl_->fd, F_NOCACHE, 1) != 0) { ::close(impl_->fd); impl_->fd = -1; }
@@ -470,6 +501,10 @@ bool DirectFile::open(const std::string& path, std::string& err) {
 
 bool DirectFile::open_rw(const std::string& path, uint64_t prealloc_bytes, std::string& err) {
     close();
+    if (has_unsettled_io()) {
+        err = "DirectFile: cannot reopen instance with unsettled kernel I/O";
+        return false;
+    }
 #if defined(__APPLE__)
     impl_->fd = ::open(path.c_str(), O_RDWR | O_CREAT, 0644);
     if (impl_->fd >= 0 && fcntl(impl_->fd, F_NOCACHE, 1) != 0) { ::close(impl_->fd); impl_->fd = -1; }
@@ -500,16 +535,31 @@ bool DirectFile::cancel_and_drain(uint32_t /*timeout_ms*/) {
     // POSIX workers execute synchronous pread/pwrite; joining all workers after clearing unissued
     // queue entries guarantees zero in-flight kernel I/O references caller buffers.
     impl_->stop_pool(/*discard_queued=*/true);
-    return true;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (impl_->test_force_cancel_timeout) {
+        impl_->unsettled_io = true;
+    }
+    return !impl_->unsettled_io;
 }
 
-bool DirectFile::has_unsettled_io() const { return false; }
+bool DirectFile::has_unsettled_io() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->unsettled_io;
+}
+
+void DirectFile::set_test_force_cancel_timeout(bool enable) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->test_force_cancel_timeout = enable;
+}
 
 void DirectFile::close() {
-    (void) cancel_and_drain(5000);
+    if (impl_->fd >= 0 || !impl_->pool.empty()) {
+        (void) cancel_and_drain(5000);
+    }
     if (impl_->fd >= 0) ::close(impl_->fd);
     impl_->fd = -1;
     impl_->size = 0;
+    std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->done.clear();
     impl_->queue.clear();
 }
