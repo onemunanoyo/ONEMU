@@ -41,6 +41,12 @@ public:
     bool open(const std::string& path, std::string& err);
     /// Open or create a read-write unbuffered backing file (pre-sized to `prealloc_bytes` if > 0) for KvSsdTier.
     bool open_rw(const std::string& path, uint64_t prealloc_bytes, std::string& err);
+    /// Stop submission workers, cancel any outstanding OS I/O, and wait up to `timeout_ms` for all kernel
+    /// overlapped/blocking I/O to complete. Returns true iff every issued I/O is proved complete so caller
+    /// buffers and OVERLAPPED state are safe to free or reuse.
+    bool cancel_and_drain(uint32_t timeout_ms = 5000);
+    /// True if a previous cancel_and_drain/close timed out with OS I/O potentially still referencing buffers.
+    bool has_unsettled_io() const;
     void close();
     bool is_open() const;
     uint64_t size() const;

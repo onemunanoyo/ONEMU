@@ -76,6 +76,7 @@ namespace {
 struct Req {
     OVERLAPPED ov;
     uint64_t tag;
+    bool in_flight = false;
 };
 }  // namespace
 
@@ -89,18 +90,22 @@ struct DirectFile::Impl {
     std::vector<Req*> all_reqs;
     std::deque<Completion> immediate;   // requests that completed without a port packet (EOF) or failed
     std::deque<Pending> queue;          // submitted, not yet issued
+    size_t pending_iocp = 0;            // requests currently in ReadFile/WriteFile or queued in kernel IOCP
+    bool unsettled_io = false;          // true if cancel_and_drain timed out with pending_iocp > 0
     std::condition_variable cv;
     bool stop = false;
     std::vector<std::thread> pool;
 
     Req* take() {
+        Req* r = nullptr;
         if (free_reqs.empty()) {
-            Req* r = new Req();
+            r = new Req();
             all_reqs.push_back(r);
-            return r;
+        } else {
+            r = free_reqs.front();
+            free_reqs.pop_front();
         }
-        Req* r = free_reqs.front();
-        free_reqs.pop_front();
+        r->in_flight = true;
         return r;
     }
 
@@ -109,6 +114,7 @@ struct DirectFile::Impl {
         {
             std::lock_guard<std::mutex> lk(mu);
             r = take();
+            ++pending_iocp;
         }
         std::memset(&r->ov, 0, sizeof r->ov);
         r->ov.Offset = (DWORD) (p.offset & 0xFFFFFFFFull);
@@ -121,7 +127,9 @@ struct DirectFile::Impl {
             const DWORD e = GetLastError();
             if (e != ERROR_IO_PENDING) {
                 std::lock_guard<std::mutex> lk(mu);
+                r->in_flight = false;
                 free_reqs.push_back(r);
+                if (pending_iocp > 0) --pending_iocp;
                 // at or past end of file: a zero-byte completion; anything else: a failed one
                 immediate.push_back(Completion{p.tag, 0, !p.is_write && e == ERROR_HANDLE_EOF});
                 PostQueuedCompletionStatus(port, 0, 0, nullptr);   // wake a waiter to collect it
@@ -142,10 +150,11 @@ struct DirectFile::Impl {
         }
     }
 
-    void stop_pool() {
+    void stop_pool(bool discard_queued = false) {
         {
             std::lock_guard<std::mutex> lk(mu);
             stop = true;
+            if (discard_queued) queue.clear();
         }
         cv.notify_all();
         for (std::thread& t : pool) t.join();
@@ -157,7 +166,10 @@ struct DirectFile::Impl {
 DirectFile::DirectFile() : impl_(new Impl) {}
 DirectFile::~DirectFile() {
     close();
-    for (Req* r : impl_->all_reqs) delete r;
+    for (Req* r : impl_->all_reqs) {
+        // Never free OVERLAPPED memory if kernel I/O could not be proved complete during shutdown.
+        if (!r->in_flight) delete r;
+    }
     delete impl_;
 }
 
@@ -251,14 +263,63 @@ bool DirectFile::open_rw(const std::string& path, uint64_t prealloc_bytes, std::
     return true;
 }
 
+bool DirectFile::cancel_and_drain(uint32_t timeout_ms) {
+    impl_->stop_pool(/*discard_queued=*/true);
+    size_t remaining = 0;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        remaining = impl_->pending_iocp;
+    }
+    if (remaining > 0 && impl_->file != INVALID_HANDLE_VALUE && impl_->port != nullptr) {
+        // Cancel all outstanding overlapped requests on this handle across all issuing threads,
+        // then wait for every kernel IOCP completion packet so OVERLAPPED & DMA buffers are safe.
+        CancelIoEx(impl_->file, nullptr);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (remaining > 0) {
+            const auto now = std::chrono::steady_clock::now();
+            DWORD wait_ms = 0;
+            if (now < deadline) {
+                wait_ms = (DWORD) std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                if (wait_ms == 0) wait_ms = 1;
+            }
+            OVERLAPPED_ENTRY entries[64];
+            ULONG got = 0;
+            if (!GetQueuedCompletionStatusEx(impl_->port, entries, 64, &got, wait_ms, FALSE)) {
+                const DWORD e = GetLastError();
+                if (e == WAIT_TIMEOUT && std::chrono::steady_clock::now() >= deadline) break;
+                if (e != WAIT_TIMEOUT) break;
+                continue;
+            }
+            std::lock_guard<std::mutex> lk(impl_->mu);
+            for (ULONG i = 0; i < got; ++i) {
+                if (entries[i].lpOverlapped == nullptr) continue;
+                Req* r = (Req*) entries[i].lpOverlapped;
+                r->in_flight = false;
+                impl_->free_reqs.push_back(r);
+                if (impl_->pending_iocp > 0) --impl_->pending_iocp;
+            }
+            remaining = impl_->pending_iocp;
+        }
+    }
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->unsettled_io = (impl_->pending_iocp > 0);
+    return !impl_->unsettled_io;
+}
+
+bool DirectFile::has_unsettled_io() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->unsettled_io;
+}
+
 void DirectFile::close() {
-    impl_->stop_pool();
+    (void) cancel_and_drain(5000);
     if (impl_->port != nullptr) CloseHandle(impl_->port);
     if (impl_->file != INVALID_HANDLE_VALUE) CloseHandle(impl_->file);
     impl_->port = nullptr;
     impl_->file = INVALID_HANDLE_VALUE;
     impl_->size = 0;
     impl_->sector_align = alignment();
+    std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->immediate.clear();
     impl_->queue.clear();
 }
@@ -330,7 +391,9 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
         // STATUS_END_OF_FILE (0xC0000011) is a legal short read at the table's last page.
         c.ok = status == 0 || status == 0xC0000011u;
         out[n++] = c;
+        r->in_flight = false;
         impl_->free_reqs.push_back(r);
+        if (impl_->pending_iocp > 0) --impl_->pending_iocp;
     }
     return n;
 }
@@ -372,10 +435,11 @@ struct DirectFile::Impl {
         }
     }
 
-    void stop_pool() {
+    void stop_pool(bool discard_queued = false) {
         {
             std::lock_guard<std::mutex> lk(mu);
             stop = true;
+            if (discard_queued) queue.clear();
         }
         cv_work.notify_all();
         for (std::thread& t : pool) t.join();
@@ -432,8 +496,17 @@ bool DirectFile::open_rw(const std::string& path, uint64_t prealloc_bytes, std::
     return true;
 }
 
+bool DirectFile::cancel_and_drain(uint32_t /*timeout_ms*/) {
+    // POSIX workers execute synchronous pread/pwrite; joining all workers after clearing unissued
+    // queue entries guarantees zero in-flight kernel I/O references caller buffers.
+    impl_->stop_pool(/*discard_queued=*/true);
+    return true;
+}
+
+bool DirectFile::has_unsettled_io() const { return false; }
+
 void DirectFile::close() {
-    impl_->stop_pool();
+    (void) cancel_and_drain(5000);
     if (impl_->fd >= 0) ::close(impl_->fd);
     impl_->fd = -1;
     impl_->size = 0;
