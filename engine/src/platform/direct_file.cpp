@@ -56,6 +56,7 @@ struct Pending {
     void* buffer;
     uint32_t length;
     uint64_t tag;
+    bool is_write = false;
 };
 
 /// The number of issuing threads: STRATA_IO_THREADS, else 4 (Windows: overlapped submits) / 16 (Linux: each
@@ -113,13 +114,16 @@ struct DirectFile::Impl {
         r->ov.Offset = (DWORD) (p.offset & 0xFFFFFFFFull);
         r->ov.OffsetHigh = (DWORD) (p.offset >> 32);
         r->tag = p.tag;
-        if (!ReadFile(file, p.buffer, p.length, nullptr, &r->ov)) {
+        const BOOL ok = p.is_write
+            ? WriteFile(file, p.buffer, p.length, nullptr, &r->ov)
+            : ReadFile(file, p.buffer, p.length, nullptr, &r->ov);
+        if (!ok) {
             const DWORD e = GetLastError();
             if (e != ERROR_IO_PENDING) {
                 std::lock_guard<std::mutex> lk(mu);
                 free_reqs.push_back(r);
                 // at or past end of file: a zero-byte completion; anything else: a failed one
-                immediate.push_back(Completion{p.tag, 0, e == ERROR_HANDLE_EOF});
+                immediate.push_back(Completion{p.tag, 0, !p.is_write && e == ERROR_HANDLE_EOF});
                 PostQueuedCompletionStatus(port, 0, 0, nullptr);   // wake a waiter to collect it
             }
         }
@@ -197,6 +201,56 @@ bool DirectFile::open(const std::string& path, std::string& err) {
     return true;
 }
 
+bool DirectFile::open_rw(const std::string& path, uint64_t prealloc_bytes, std::string& err) {
+    close();
+    const int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    std::wstring wpath((size_t) (wlen > 0 ? wlen : 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wlen);
+    impl_->file = CreateFileW(wpath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                              FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (impl_->file == INVALID_HANDLE_VALUE) {
+        err = "DirectFile: cannot open_rw " + path + " (error " + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    FILE_STORAGE_INFO fsi{};
+    if (GetFileInformationByHandleEx(impl_->file, FileStorageInfo, &fsi, sizeof(fsi))) {
+        impl_->sector_align = round_up_sector_alignment(fsi.LogicalBytesPerSector,
+                                                        fsi.PhysicalBytesPerSectorForAtomicity);
+    } else {
+        impl_->sector_align = alignment();
+    }
+    if (prealloc_bytes > 0) {
+        const uint64_t aligned = ((prealloc_bytes + impl_->sector_align - 1) / impl_->sector_align) * impl_->sector_align;
+        LARGE_INTEGER cur_sz{};
+        if (GetFileSizeEx(impl_->file, &cur_sz) && (uint64_t) cur_sz.QuadPart < aligned) {
+            LARGE_INTEGER target{};
+            target.QuadPart = (LONGLONG) aligned;
+            if (!SetFilePointerEx(impl_->file, target, nullptr, FILE_BEGIN) || !SetEndOfFile(impl_->file)) {
+                err = "DirectFile: cannot preallocate " + path + " (error " + std::to_string(GetLastError()) + ")";
+                close();
+                return false;
+            }
+        }
+    }
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(impl_->file, &sz)) {
+        err = "DirectFile: cannot size " + path;
+        close();
+        return false;
+    }
+    impl_->size = (uint64_t) sz.QuadPart;
+    impl_->port = CreateIoCompletionPort(impl_->file, nullptr, 0, 1);
+    if (impl_->port == nullptr) {
+        err = "DirectFile: CreateIoCompletionPort failed (error " + std::to_string(GetLastError()) + ")";
+        close();
+        return false;
+    }
+    const int n = io_threads(4);
+    for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { strata::aux_cpus::pin_current_thread(); impl_->worker(); });
+    return true;
+}
+
 void DirectFile::close() {
     impl_->stop_pool();
     if (impl_->port != nullptr) CloseHandle(impl_->port);
@@ -222,7 +276,22 @@ bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t
     }
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
-        impl_->queue.push_back(Pending{offset, buffer, length, tag});
+        impl_->queue.push_back(Pending{offset, buffer, length, tag, false});
+    }
+    impl_->cv.notify_one();
+    return true;
+}
+
+bool DirectFile::submit_write(uint64_t offset, const void* buffer, uint32_t length, uint64_t tag, std::string& err) {
+    if (!is_open()) { err = "DirectFile: not open"; return false; }
+    const uint32_t align = impl_->sector_align;
+    if (offset % align || length % align || ((uintptr_t) buffer) % align || length == 0) {
+        err = "DirectFile: unaligned write request";
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        impl_->queue.push_back(Pending{offset, const_cast<void*>(buffer), length, tag, true});
     }
     impl_->cv.notify_one();
     return true;
@@ -294,7 +363,9 @@ struct DirectFile::Impl {
             const Pending p = queue.front();
             queue.pop_front();
             lk.unlock();
-            const ssize_t got = pread(fd, p.buffer, p.length, (off_t) p.offset);
+            const ssize_t got = p.is_write
+                ? pwrite(fd, p.buffer, p.length, (off_t) p.offset)
+                : pread(fd, p.buffer, p.length, (off_t) p.offset);
             lk.lock();
             done.push_back(Completion{p.tag, got < 0 ? 0u : (uint32_t) got, got >= 0});
             cv_done.notify_all();
@@ -333,6 +404,34 @@ bool DirectFile::open(const std::string& path, std::string& err) {
     return true;
 }
 
+bool DirectFile::open_rw(const std::string& path, uint64_t prealloc_bytes, std::string& err) {
+    close();
+#if defined(__APPLE__)
+    impl_->fd = ::open(path.c_str(), O_RDWR | O_CREAT, 0644);
+    if (impl_->fd >= 0 && fcntl(impl_->fd, F_NOCACHE, 1) != 0) { ::close(impl_->fd); impl_->fd = -1; }
+#else
+    impl_->fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_DIRECT, 0644);
+#endif
+    if (impl_->fd < 0) { err = "DirectFile: cannot open_rw " + path; return false; }
+    struct stat st;
+    if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
+    if (prealloc_bytes > 0) {
+        const uint64_t aligned = ((prealloc_bytes + impl_->sector_align - 1) / impl_->sector_align) * impl_->sector_align;
+        if ((uint64_t) st.st_size < aligned) {
+            if (ftruncate(impl_->fd, (off_t) aligned) != 0) {
+                err = "DirectFile: cannot preallocate " + path;
+                close();
+                return false;
+            }
+            st.st_size = (off_t) aligned;
+        }
+    }
+    impl_->size = (uint64_t) st.st_size;
+    const int n = io_threads(16);
+    for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { strata::aux_cpus::pin_current_thread(); impl_->worker(); });
+    return true;
+}
+
 void DirectFile::close() {
     impl_->stop_pool();
     if (impl_->fd >= 0) ::close(impl_->fd);
@@ -347,6 +446,7 @@ uint64_t DirectFile::size() const { return impl_->size; }
 uint32_t DirectFile::sector_alignment() const { return impl_->sector_align; }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
+    if (!is_open()) { err = "DirectFile: not open"; return false; }
     const uint32_t align = impl_->sector_align;
     if (offset % align || length % align || ((uintptr_t) buffer) % align || length == 0) {
         err = "DirectFile: unaligned request";
@@ -354,7 +454,22 @@ bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t
     }
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
-        impl_->queue.push_back(Pending{offset, buffer, length, tag});
+        impl_->queue.push_back(Pending{offset, buffer, length, tag, false});
+    }
+    impl_->cv_work.notify_one();
+    return true;
+}
+
+bool DirectFile::submit_write(uint64_t offset, const void* buffer, uint32_t length, uint64_t tag, std::string& err) {
+    if (!is_open()) { err = "DirectFile: not open"; return false; }
+    const uint32_t align = impl_->sector_align;
+    if (offset % align || length % align || ((uintptr_t) buffer) % align || length == 0) {
+        err = "DirectFile: unaligned write request";
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        impl_->queue.push_back(Pending{offset, const_cast<void*>(buffer), length, tag, true});
     }
     impl_->cv_work.notify_one();
     return true;

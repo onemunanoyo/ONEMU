@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 namespace strata::kernels {
 namespace {
@@ -27,7 +28,14 @@ struct Runs {
     const uint8_t* src[4];
     uint8_t* dst[4];
     int len[4];
+    int l2_plane_off[4];
     int n;
+    const uint8_t* l2_pool;
+    const int32_t* l2_page_table;
+    int l2_sp_stride;
+    int l2_block_bytes;
+    int l2_sp_shift;
+    int l2_sp_mask;
 };
 
 Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const QsaShapes& s) {
@@ -57,6 +65,19 @@ Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const 
         r.src[0] = (const uint8_t*) host.k_pool; r.dst[0] = (uint8_t*) slots.k_pool; r.len[0] = bytes;
         r.src[1] = (const uint8_t*) host.v_pool; r.dst[1] = (uint8_t*) slots.v_pool; r.len[1] = bytes;
         r.n = 2;
+    }
+    r.l2_pool = host.l2_pool;
+    r.l2_page_table = host.l2_page_table;
+    r.l2_sp_stride = host.l2_sp_stride;
+    r.l2_sp_shift = host.l2_sp_shift;
+    r.l2_sp_mask = host.l2_sp_mask;
+    if (host.l2_page_table != nullptr && host.l2_pages_per_sp > 0) {
+        int off = 0;
+        for (int a = 0; a < r.n; ++a) {
+            r.l2_plane_off[a] = off;
+            off += r.len[a];
+        }
+        r.l2_block_bytes = host.l2_block_bytes > 0 ? host.l2_block_bytes : off;
     }
     return r;
 }
@@ -210,8 +231,16 @@ __global__ void copy_groups_kernel(KvCopyGroups cg) {
     const Runs r = cg.runs[g];
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = miss_block[k], sl = miss_slot[k];
+        const int32_t lp = r.l2_page_table ? r.l2_page_table[b] : -1;
+        if (r.l2_page_table && lp < 0) continue;
+        const uint8_t* blk_base = r.l2_page_table
+            ? (r.l2_pool + (long long) (lp >> r.l2_sp_shift) * (long long) r.l2_sp_stride
+                         + (long long) (lp & r.l2_sp_mask) * (long long) r.l2_block_bytes)
+            : nullptr;
         for (int a = 0; a < r.n; ++a) {
-            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
+            const uint4* src = r.l2_page_table
+                ? reinterpret_cast<const uint4*>(blk_base + r.l2_plane_off[a])
+                : reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
             uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
             for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
         }
@@ -223,8 +252,16 @@ __global__ void copy_kernel(KvStreamMap m, Runs r) {
     const int need = m.ctl[2];
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = m.miss_block[k], sl = m.miss_slot[k];
+        const int32_t lp = r.l2_page_table ? r.l2_page_table[b] : -1;
+        if (r.l2_page_table && lp < 0) continue;
+        const uint8_t* blk_base = r.l2_page_table
+            ? (r.l2_pool + (long long) (lp >> r.l2_sp_shift) * (long long) r.l2_sp_stride
+                         + (long long) (lp & r.l2_sp_mask) * (long long) r.l2_block_bytes)
+            : nullptr;
         for (int a = 0; a < r.n; ++a) {
-            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
+            const uint4* src = r.l2_page_table
+                ? reinterpret_cast<const uint4*>(blk_base + r.l2_plane_off[a])
+                : reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
             uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
             for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
         }
@@ -265,6 +302,23 @@ void kv_stream_reset(const KvStreamMap& m, void* stream) {
     check("reset");
 }
 
+struct L2HostBridgeCtx {
+    void (*fn)(void*, int, const int32_t*, int);
+    void* ctx;
+    int layer;
+    const int32_t* ctl_host;
+    const int32_t* miss_host;
+    int32_t cap;
+};
+
+void CUDART_CB l2_host_trampoline(void* user_data) {
+    const auto* c = static_cast<const L2HostBridgeCtx*>(user_data);
+    const int n_miss = *c->ctl_host;
+    if (n_miss > 0 && c->fn != nullptr) {
+        c->fn(c->ctx, c->layer, c->miss_host, n_miss < c->cap ? n_miss : c->cap);
+    }
+}
+
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream) {
@@ -283,6 +337,20 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     }
     resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     check("resolve");
+    if (host.l2_ensure_fn != nullptr && host.l2_ctl_host != nullptr && host.l2_miss_host != nullptr) {
+        cudaMemcpyAsync(host.l2_ctl_host, m.ctl + 2, sizeof(int32_t), cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+        const int32_t copy_cap = host.l2_miss_cap > 0 && host.l2_miss_cap < (int32_t) m.n_slots
+            ? host.l2_miss_cap : (int32_t) m.n_slots;
+        cudaMemcpyAsync(host.l2_miss_host, m.miss_block, (size_t) copy_cap * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+        // Persistent per-layer bridge struct (one per layer index) so captured CUDA Graphs keep valid pointer
+        static L2HostBridgeCtx bridge_pool[64];
+        L2HostBridgeCtx& bc = bridge_pool[host.l2_layer & 63];
+        bc = L2HostBridgeCtx{host.l2_ensure_fn, host.l2_ctx, host.l2_layer,
+                             host.l2_ctl_host, host.l2_miss_host, copy_cap};
+        cudaLaunchHostFunc((cudaStream_t) stream, l2_host_trampoline, &bc);
+        check("l2_host_bridge");
+    }
     copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
     check("copy");
 }
@@ -325,6 +393,22 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
     const cudaStream_t cs = (cudaStream_t) stream;
     resolve_groups_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
     check("resolve groups");
+    for (int i = 0; i < g.ng; ++i) {
+        const KvHostPools& h = g.host[i];
+        if (h.l2_ensure_fn != nullptr && h.l2_ctl_host != nullptr && h.l2_miss_host != nullptr) {
+            cudaMemcpyAsync(h.l2_ctl_host, g.map[i].ctl + 2, sizeof(int32_t), cudaMemcpyDeviceToHost, cs);
+            const int32_t copy_cap = h.l2_miss_cap > 0 && h.l2_miss_cap < (int32_t) g.map[i].n_slots
+                ? h.l2_miss_cap : (int32_t) g.map[i].n_slots;
+            cudaMemcpyAsync(h.l2_miss_host, g.map[i].miss_block, (size_t) copy_cap * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, cs);
+            static L2HostBridgeCtx group_bridge_pool[64];
+            L2HostBridgeCtx& bc = group_bridge_pool[h.l2_layer & 63];
+            bc = L2HostBridgeCtx{h.l2_ensure_fn, h.l2_ctx, h.l2_layer,
+                                 h.l2_ctl_host, h.l2_miss_host, copy_cap};
+            cudaLaunchHostFunc(cs, l2_host_trampoline, &bc);
+            check("l2_host_bridge groups");
+        }
+    }
     const unsigned copy_x = g.ng <= 1 ? 96u : (g.ng == 2 ? 48u : 32u);
     copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(cg);
     check("copy groups");
@@ -335,9 +419,42 @@ void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void*
     check("ring table");
 }
 
+__global__ void copy_l2_range_kernel(Runs r, int64_t b0, int64_t count, int64_t n_slots) {
+    for (int64_t k = blockIdx.x; k < count; k += gridDim.x) {
+        const int64_t b = b0 + k;
+        const int64_t sl = n_slots > 0 ? (b % n_slots) : b;
+        const int32_t lp = r.l2_page_table[b];
+        if (lp < 0) continue;
+        const uint8_t* blk_base = r.l2_pool
+            + (long long) (lp >> r.l2_sp_shift) * (long long) r.l2_sp_stride
+            + (long long) (lp & r.l2_sp_mask) * (long long) r.l2_block_bytes;
+        for (int a = 0; a < r.n; ++a) {
+            const uint4* src = reinterpret_cast<const uint4*>(blk_base + r.l2_plane_off[a]);
+            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
+            for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
+        }
+    }
+}
+
 void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
                      int64_t n_slots, const QsaShapes& s, void* stream) {
     const Runs r = runs_of(slots, host, fmt, s);
+    if (r.src[0] == nullptr && host.l2_pool != nullptr && host.l2_ensure_fn != nullptr) {
+        const int64_t chunk = host.l2_max_chunk_blocks > 0 ? (int64_t) host.l2_max_chunk_blocks : 2048;
+        std::vector<int32_t> lps;
+        for (int64_t cb = b0; cb < b1; cb += chunk) {
+            const int64_t cnt = std::min<int64_t>(chunk, b1 - cb);
+            lps.resize((size_t) cnt);
+            for (int64_t i = 0; i < cnt; ++i) lps[(size_t) i] = (int32_t) (cb + i);
+            cudaStreamSynchronize((cudaStream_t) stream);
+            host.l2_ensure_fn(host.l2_ctx, host.l2_layer, lps.data(), (int) cnt);
+            const unsigned grid = (unsigned) std::min<int64_t>(cnt, 256);
+            copy_l2_range_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(r, cb, cnt, n_slots);
+            check("ring restore l2");
+        }
+        cudaStreamSynchronize((cudaStream_t) stream);
+        return;
+    }
     for (int64_t b = b0; b < b1;) {
         const int64_t sl = b % n_slots, run = std::min<int64_t>(b1 - b, n_slots - sl);   // up to the ring's end
         for (int a = 0; a < r.n; ++a)
@@ -352,6 +469,22 @@ void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int 
                         const QsaShapes& s, void* stream) {
     if (n_blocks <= 0) return;
     const Runs r = runs_of(stage, host, fmt, s);
+    if (r.src[0] == nullptr && host.l2_pool != nullptr && host.l2_ensure_fn != nullptr) {
+        const int64_t chunk = host.l2_max_chunk_blocks > 0 ? (int64_t) host.l2_max_chunk_blocks : 2048;
+        std::vector<int32_t> lps;
+        for (int64_t cb = 0; cb < n_blocks; cb += chunk) {
+            const int64_t cnt = std::min<int64_t>(chunk, n_blocks - cb);
+            lps.resize((size_t) cnt);
+            for (int64_t i = 0; i < cnt; ++i) lps[(size_t) i] = (int32_t) (cb + i);
+            cudaStreamSynchronize((cudaStream_t) stream);
+            host.l2_ensure_fn(host.l2_ctx, host.l2_layer, lps.data(), (int) cnt);
+            const unsigned grid = (unsigned) std::min<int64_t>(cnt, 256);
+            copy_l2_range_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(r, cb, cnt, 0);
+            check("stage l2");
+        }
+        cudaStreamSynchronize((cudaStream_t) stream);
+        return;
+    }
     for (int a = 0; a < r.n; ++a)
         if (cudaMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), cudaMemcpyDefault,
                             (cudaStream_t) stream) != cudaSuccess)
@@ -362,6 +495,32 @@ void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int 
                         const QsaShapes& s, void* stream) {
     if (b1 <= b0) return;
     const Runs r = runs_of(stage, host, fmt, s);   // src: the host copy, dst: the staging pool (identity layout both)
+    if (r.src[0] == nullptr && host.l2_pool != nullptr && (host.l2_write_batch_fn != nullptr || host.l2_write_fn != nullptr)) {
+        const int64_t cnt = b1 - b0;
+        std::vector<std::vector<uint8_t>> bufs((size_t) r.n);
+        for (int a = 0; a < r.n; ++a) {
+            bufs[(size_t) a].resize((size_t) (cnt * r.len[a]));
+            if (cudaMemcpyAsync(bufs[(size_t) a].data(), r.dst[a] + b0 * r.len[a], (size_t) (cnt * r.len[a]),
+                                cudaMemcpyDeviceToHost, (cudaStream_t) stream) != cudaSuccess)
+                check("unstage l2");
+        }
+        cudaStreamSynchronize((cudaStream_t) stream);
+        const uint8_t* ptrs[4] = {};
+        int64_t lens64[4] = {};
+        for (int a = 0; a < r.n; ++a) {
+            ptrs[a] = bufs[(size_t) a].data();
+            lens64[a] = r.len[a];
+        }
+        if (host.l2_write_batch_fn != nullptr) {
+            host.l2_write_batch_fn(host.l2_ctx, host.l2_layer, (int32_t) b0, (int32_t) cnt, ptrs, lens64, r.n);
+        } else {
+            for (int64_t i = 0; i < cnt; ++i) {
+                for (int a = 0; a < r.n; ++a) ptrs[a] = bufs[(size_t) a].data() + i * r.len[a];
+                host.l2_write_fn(host.l2_ctx, host.l2_layer, (int32_t) (b0 + i), ptrs, lens64, r.n);
+            }
+        }
+        return;
+    }
     for (int a = 0; a < r.n; ++a)
         if (cudaMemcpyAsync((void*) (r.src[a] + b0 * r.len[a]), r.dst[a] + b0 * r.len[a], (size_t) ((b1 - b0) * r.len[a]),
                             cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)

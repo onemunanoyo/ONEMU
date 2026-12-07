@@ -39,6 +39,8 @@ public:
     DirectFile& operator=(const DirectFile&) = delete;
 
     bool open(const std::string& path, std::string& err);
+    /// Open or create a read-write unbuffered backing file (pre-sized to `prealloc_bytes` if > 0) for KvSsdTier.
+    bool open_rw(const std::string& path, uint64_t prealloc_bytes, std::string& err);
     void close();
     bool is_open() const;
     uint64_t size() const;
@@ -49,6 +51,9 @@ public:
     /// Queue one read. Returns false (and sets `err`) if the request could not be queued; a queued request
     /// always produces exactly one completion.
     bool submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err);
+
+    /// Queue one unbuffered write (same alignment contract as `submit`).
+    bool submit_write(uint64_t offset, const void* buffer, uint32_t length, uint64_t tag, std::string& err);
 
     /// Wait for up to `max` completions; returns how many were written to `out`. `timeout_ms` < 0 waits
     /// forever; 0 polls. A `wake()` shows up as one completion with tag `WAKE_TAG`.

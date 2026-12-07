@@ -290,6 +290,15 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
 /// resident state).
 void qsa_set_kv_resident(int64_t cells);
+/// MFlashKV-style 3-tier NVMe KV pager (--kv-tier ssd): replaces full-context pinned RAM with a shared
+/// L2 Exact-LRU pinned RAM pool (`l2_mb` MiB) backed by an unbuffered DirectFile NVMe store at `ssd_path`.
+void qsa_set_kv_ssd_tier(bool enabled, const std::string& ssd_path, uint64_t l2_mb, uint32_t pages_per_sp = 16,
+                         int max_slots = 1);
+bool qsa_kv_ssd_enabled();
+void qsa_kv_ssd_prepare_write(int64_t pos_first, int64_t n_tokens, int64_t page_size, void* stream);
+void qsa_kv_ssd_prepare_write_layer(const QsaState& st, int64_t pos_first, int64_t n_tokens, int64_t page_size, void* stream);
+void qsa_kv_ssd_print_stats(bool reset_after = false);
+void qsa_kv_ssd_shutdown();
 /// THE ELASTIC K/V (--kv-grow; vmm.hpp).  A mode-0 state's K/V pools get addresses for every cell of the context but
 /// physical memory only for the first `init_cells`; `qsa_kv_elastic_grow` maps more as the context grows (from
 /// chunks the expert cache gives up) and `qsa_kv_elastic_shrink` hands them back.  The addresses never move, so the

@@ -4187,6 +4187,9 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = pos_t;
     }
+    if (qsa_kv_ssd_enabled()) {
+        qsa_kv_ssd_prepare_write(pos0, T, s.page_size, cs_);
+    }
 #ifdef STRATA_WITH_LOOP
     if (h_cd_omega_ != nullptr) {
         const auto& la = strata::kernels::loop_adapter();
@@ -4692,6 +4695,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
+                if (qsa_kv_ssd_enabled() && (now - a > std::chrono::milliseconds(2))) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
 #if defined(STRATA_VERIFY_HGL)
                 const cudaError_t q = launch_o ? launch_o->query() : cudaStreamQuery(cs_);
 #else
@@ -6081,6 +6087,14 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = (int32_t) pos[t];
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = (int32_t) pos[t];
     }
+    if (qsa_kv_ssd_enabled()) {
+        for (int t = 0; t < S; ++t) {
+            const SessionState& sx = *slots_[(size_t) rows[t]];
+            for (int64_t j = 0; j < sx.qsa_alloc; ++j) {
+                qsa_kv_ssd_prepare_write_layer(sx.qsa_states[sx.qsa_ord0 + j], pos[t], 1, s.page_size, cs_);
+            }
+        }
+    }
     if (ss_->ple.ready() && ple_stage()) {
         uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
         for (int t = 0; t < S; ++t) {
@@ -6214,6 +6228,9 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
+                if (qsa_kv_ssd_enabled() && (now - a > std::chrono::milliseconds(2))) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
                 const cudaError_t q = cudaStreamQuery(cs_);
                 if (q != cudaErrorNotReady && *seq < want) {
                     err = "verify batch: layer " + std::to_string(l) + " never rang (" +
@@ -6842,6 +6859,9 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
             const double now = now_ms();
             if (now - fl_flush_ms_ > 2.0) {   // flush WDDM and notice a dead graph, as run() does
                 fl_flush_ms_ = now;
+                if (qsa_kv_ssd_enabled() && (now - fl_since_ms_ > 2.0)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
                 const cudaError_t q = cudaEventQuery(ev_done_);
                 if (q != cudaErrorNotReady && *(volatile uint32_t*) h_seq_ < want) {
                     trace_ev("NEVER-RANG", fl_k_, l, (int64_t) q);

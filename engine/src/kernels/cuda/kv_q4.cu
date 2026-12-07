@@ -115,6 +115,16 @@ __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restr
     if (host.k_q4 != nullptr)
         q4_store(is_v ? host.v_q4 : host.k_q4, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t,
                  d, byte);
+    else if (host.l2_pool != nullptr && host.l2_page_table != nullptr) {
+        const int32_t lp = __ldg(host.l2_page_table + (pos / page_size));
+        if (lp >= 0) {
+            uint8_t* blk = host.l2_pool
+                + (long long) (lp >> host.l2_sp_shift) * (long long) host.l2_sp_stride
+                + (long long) (lp & host.l2_sp_mask) * (long long) host.l2_block_bytes
+                + (long long) (is_v ? host.l2_off_v : host.l2_off_k);
+            q4_store(blk, (long long) h * page_size + (pos % page_size), b, t, d, byte);
+        }
+    }
 }
 
 // The prompt path: grid (T, kv_heads, groups), K then V; also into the staging pool (identity layout) when given.
@@ -134,6 +144,16 @@ __global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* _
     const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
     if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, th, d, byte);
     if (host.k_q4 != nullptr) q4_store(is_v ? host.v_q4 : host.k_q4, row_id, b, th, d, byte);
+    else if (host.l2_pool != nullptr && host.l2_page_table != nullptr) {
+        const int32_t lp = __ldg(host.l2_page_table + (pos / page_size));
+        if (lp >= 0) {
+            uint8_t* blk = host.l2_pool
+                + (long long) (lp >> host.l2_sp_shift) * (long long) host.l2_sp_stride
+                + (long long) (lp & host.l2_sp_mask) * (long long) host.l2_block_bytes
+                + (long long) (is_v ? host.l2_off_v : host.l2_off_k);
+            q4_store(blk, (long long) h * page_size + (pos % page_size), b, th, d, byte);
+        }
+    }
     if (stage.k_q4 != nullptr) q4_store(is_v ? stage.v_q4 : stage.k_q4, row_id, b, th, d, byte);
 }
 

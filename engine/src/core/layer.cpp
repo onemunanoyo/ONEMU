@@ -1,6 +1,16 @@
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "strata/core/layer.hpp"
+#include "strata/core/kv_ssd_tier.hpp"
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/native_head.hpp"
@@ -584,6 +594,77 @@ namespace {
 // KV streaming (docs/kv-streaming-design.md): 0 keeps every cell in VRAM.
 int64_t g_kv_resident = 0;
 uint64_t g_kv_host_bytes = 0;
+bool g_kv_ssd_enabled = false;
+std::string g_kv_ssd_path;
+uint64_t g_kv_ssd_l2_mb = 512;
+uint32_t g_kv_ssd_sp_pages = 16;
+int g_kv_ssd_max_slots = 1;
+KvSsdTier* g_kv_ssd_tier = nullptr;
+int g_kv_ssd_next_layer = 0;
+
+void* kv_ssd_alloc_pinned(size_t bytes) {
+    uint8_t* h = nullptr;
+    if (strata::core::host_alloc_guarded((void**) &h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+        return h;
+    }
+    (void) cudaGetLastError();
+    return nullptr;
+}
+void kv_ssd_free_pinned(void* p) {
+    if (p) cudaFreeHost(p);
+}
+void kv_ssd_ensure_cb(void* ctx, int layer, const int32_t* miss_blocks, int n_miss) {
+#if defined(_WIN32)
+    // CUDA's host-callback thread may inherit the pinned host thread's single-core affinity mask.
+    // While verify.cpp busy-spins on that core waiting for the GPU, any blocking IOCP wait here
+    // would starve upon wakeup unless this callback thread can schedule onto any free core.
+    static thread_local bool affinity_unpinned = false;
+    if (!affinity_unpinned) {
+        DWORD_PTR proc_mask = 0, sys_mask = 0;
+        if (GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) && proc_mask != 0) {
+            SetThreadAffinityMask(GetCurrentThread(), proc_mask);
+        }
+        affinity_unpinned = true;
+    }
+#endif
+    auto* tier = static_cast<KvSsdTier*>(ctx);
+    std::string err;
+    if (tier && !tier->ensure_resident(layer, miss_blocks, n_miss, err)) {
+        std::fprintf(stderr, "strata: KvSsdTier ensure_resident(layer=%d) failed: %s\n", layer, err.c_str());
+    }
+}
+void kv_ssd_write_cb(void* ctx, int layer, int32_t lp, const uint8_t* const* planes, const int64_t* lens, int n_planes) {
+    auto* tier = static_cast<KvSsdTier*>(ctx);
+    if (!tier || n_planes <= 0) return;
+    uint8_t buf[32768];
+    size_t off = 0;
+    for (int a = 0; a < n_planes; ++a) {
+        if (off + (size_t) lens[a] > sizeof(buf)) return;
+        std::memcpy(buf + off, planes[a], (size_t) lens[a]);
+        off += (size_t) lens[a];
+    }
+    std::string err;
+    if (!tier->write_block(layer, lp, buf, err)) {
+        std::fprintf(stderr, "strata: KvSsdTier write_block(layer=%d, lp=%d) failed: %s\n", layer, lp, err.c_str());
+    }
+}
+void kv_ssd_write_batch_cb(void* ctx, int layer, int32_t b0, int32_t count,
+                           const uint8_t* const* planes, const int64_t* lens, int n_planes) {
+    auto* tier = static_cast<KvSsdTier*>(ctx);
+    if (!tier || count <= 0 || n_planes <= 0) return;
+    std::string err;
+    if (!tier->write_blocks_planes(layer, b0, count, planes, lens, n_planes, err)) {
+        std::fprintf(stderr, "strata: KvSsdTier write_blocks_planes(layer=%d, b0=%d, count=%d) failed: %s\n",
+                     layer, b0, count, err.c_str());
+    }
+}
+void kv_ssd_sync_stream_cb(void* stream_ptr) {
+    cudaStream_t cs = (cudaStream_t) stream_ptr;
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(cs, &st) == cudaSuccess && st == cudaStreamCaptureStatusNone) {
+        (void) cudaStreamSynchronize(cs);
+    }
+}
 
 // The KV host copy: pinned and device-mapped. cudaHostAlloc is the default, but under WSL2 the driver caps what
 // cudaHostAlloc(Mapped) may pin at about 1 GiB in all, while cudaHostRegister of ordinary memory is not capped there:
@@ -779,6 +860,58 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8
 
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
 int64_t qsa_kv_resident() { return g_kv_resident; }
+
+void qsa_set_kv_ssd_tier(bool enabled, const std::string& ssd_path, uint64_t l2_mb, uint32_t pages_per_sp, int max_slots) {
+    g_kv_ssd_enabled = enabled;
+    g_kv_ssd_path = ssd_path;
+    g_kv_ssd_l2_mb = l2_mb > 0 ? l2_mb : 512;
+    g_kv_ssd_sp_pages = pages_per_sp > 0 ? pages_per_sp : 16;
+    g_kv_ssd_max_slots = max_slots > 0 ? max_slots : 1;
+}
+bool qsa_kv_ssd_enabled() { return g_kv_ssd_enabled; }
+void qsa_kv_ssd_prepare_write(int64_t pos_first, int64_t n_tokens, int64_t page_size, void* stream) {
+    if (!g_kv_ssd_tier || g_kv_ssd_next_layer <= 0 || n_tokens <= 0 || page_size <= 0) return;
+    const int32_t b0 = (int32_t) (pos_first / page_size);
+    const int32_t b1 = (int32_t) ((pos_first + n_tokens - 1) / page_size + 1);
+    std::string err;
+    if (!g_kv_ssd_tier->prepare_write_all_layers(g_kv_ssd_next_layer, b0, b1, err, kv_ssd_sync_stream_cb, stream)) {
+        std::fprintf(stderr, "strata: KvSsdTier prepare_write(%d..%d) failed: %s\n", b0, b1, err.c_str());
+    }
+}
+void qsa_kv_ssd_prepare_write_layer(const QsaState& st, int64_t pos_first, int64_t n_tokens, int64_t page_size, void* stream) {
+    if (!st.host.l2_ctx || n_tokens <= 0 || page_size <= 0) return;
+    auto* tier = static_cast<KvSsdTier*>(st.host.l2_ctx);
+    const int32_t b0 = (int32_t) (pos_first / page_size);
+    const int32_t b1 = (int32_t) ((pos_first + n_tokens - 1) / page_size + 1);
+    std::string err;
+    if (!tier->prepare_write_range(st.host.l2_layer, b0, b1, err, kv_ssd_sync_stream_cb, stream)) {
+        std::fprintf(stderr, "strata: KvSsdTier prepare_write_layer(layer=%d, %d..%d) failed: %s\n",
+                     st.host.l2_layer, b0, b1, err.c_str());
+    }
+}
+void qsa_kv_ssd_print_stats(bool reset_after) {
+    if (!g_kv_ssd_tier) return;
+    const KvSsdStats s = g_kv_ssd_tier->stats();
+    const uint64_t tot = s.l2_hits + s.l2_misses;
+    const double hr = tot ? (100.0 * double(s.l2_hits) / double(tot)) : 100.0;
+    std::fprintf(stderr,
+                 "strata: KvSsdTier: L2 hit=%.2f%% (%llu/%llu) ssd_reads=%llu (rmw=%llu) ssd_writes=%llu "
+                 "evictions=%llu wprep=%llu/%llu submit=%.2f ms wait=%.2f ms\n",
+                 hr, (unsigned long long) s.l2_hits, (unsigned long long) tot,
+                 (unsigned long long) s.ssd_read_sp, (unsigned long long) s.rmw_reads,
+                 (unsigned long long) s.ssd_write_sp, (unsigned long long) s.evictions,
+                 (unsigned long long) s.write_prep_hits, (unsigned long long) s.write_prep_allocs,
+                 s.submit_us / 1000.0, s.read_wait_us / 1000.0);
+    if (reset_after) g_kv_ssd_tier->reset_stats();
+}
+void qsa_kv_ssd_shutdown() {
+    if (g_kv_ssd_tier) {
+        g_kv_ssd_tier->shutdown();
+        delete g_kv_ssd_tier;
+        g_kv_ssd_tier = nullptr;
+        g_kv_ssd_next_layer = 0;
+    }
+}
 // The least KV window a streamed session keeps in VRAM (cells): 4096 (was 20480; a window of 4096 and of 8192 gave the same tokens as 20480 with the cache fixed and route tail
 // skip off, 2 requests at 128K, 20K- and 8K-token prompts; setup still writes 32768, fit_start walks 20480 / 8192 / 4096 only on a card that is short).  STRATA_KV_RESIDENT_MIN=N overrides (the
 // selection reads at most idx_top_k + idx_block - 1 cells per row, so a window of a few thousand cells holds it; the pool must hold the blocks of every row of a verify window).
@@ -933,7 +1066,93 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host_cpu_base = nullptr;
     st.host_device_base = nullptr;
     st.host_allocation_bytes = 0;
-    if (p.mode != 0) {
+    if (p.mode == 1 && g_kv_ssd_enabled) {
+        if (g_kv_ssd_tier == nullptr) {
+            g_kv_ssd_tier = new KvSsdTier();
+            KvSsdConfig kcfg;
+            const int n_qsa = (int) std::max<int64_t>(1, g.n_qsa_layers());
+            kcfg.n_layers = std::min(64, n_qsa * std::max(1, g_kv_ssd_max_slots));
+            kcfg.max_blocks_per_layer = pages;
+            kcfg.block_bytes = (uint32_t) strata::kernels::kv_block_bytes(s, qsa_kv_format(st));
+            kcfg.pages_per_superpage = g_kv_ssd_sp_pages;
+            kcfg.l2_budget_bytes = g_kv_ssd_l2_mb << 20;
+            kcfg.ssd_path = g_kv_ssd_path.empty() ? "strata_kv_tier.kv" : g_kv_ssd_path;
+            kcfg.alloc_pinned = kv_ssd_alloc_pinned;
+            kcfg.free_pinned = kv_ssd_free_pinned;
+            std::string kerr;
+            if (!g_kv_ssd_tier->init(kcfg, kerr)) {
+                std::fprintf(stderr, "strata: KvSsdTier init failed: %s\n", kerr.c_str());
+                delete g_kv_ssd_tier;
+                g_kv_ssd_tier = nullptr;
+                return 0;
+            }
+            g_kv_host_bytes += (g_kv_ssd_l2_mb << 20);
+            g_kv_ssd_next_layer = 0;
+            std::fprintf(stderr,
+                         "strata: KvSsdTier: layers=%d block=%u B L2=%llu MiB (%d SP x %u KiB) + NVMe %.2f GiB at %s\n",
+                         kcfg.n_layers, kcfg.block_bytes,
+                         (unsigned long long) g_kv_ssd_l2_mb, g_kv_ssd_tier->num_l2_superpages(),
+                         g_kv_ssd_tier->superpage_disk_bytes() / 1024u,
+                         (double) g_kv_ssd_tier->backing_file_bytes() / 1073741824.0,
+                         kcfg.ssd_path.c_str());
+        }
+        const int lid = g_kv_ssd_next_layer++;
+        if (lid >= g_kv_ssd_tier->num_layers()) {
+            std::fprintf(stderr, "strata: KvSsdTier layer overflow (%d >= %d); raise max_slots\n",
+                         lid, g_kv_ssd_tier->num_layers());
+            return 0;
+        }
+        uint8_t* d_pool = nullptr;
+        int32_t* d_pt = nullptr;
+        if (cudaHostGetDevicePointer((void**) &d_pool, g_kv_ssd_tier->l2_pool_base(), 0) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &d_pt, g_kv_ssd_tier->l2_page_table(lid), 0) != cudaSuccess) {
+            std::fprintf(stderr, "strata: KvSsdTier cudaHostGetDevicePointer failed\n");
+            return 0;
+        }
+        const uint32_t psp = g_kv_ssd_tier->pages_per_superpage();
+        uint32_t sp_shift = 0;
+        while ((1u << sp_shift) < psp) ++sp_shift;
+        const int32_t blk_rows = (int32_t) (s.n_head_kv * s.page_size);
+        const int32_t q8_codes = blk_rows * (int32_t) s.head_dim;
+        const int32_t q8_scales = blk_rows * (int32_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
+        const int32_t q4_bytes = blk_rows * (int32_t) q4_row;
+        const int32_t f16_bytes = blk_rows * (int32_t) s.head_dim * 2;
+
+        st.host.l2_pool = d_pool;
+        st.host.l2_page_table = d_pt;
+        st.host.l2_sp_stride = (int32_t) g_kv_ssd_tier->superpage_disk_bytes();
+        st.host.l2_block_bytes = (int32_t) g_kv_ssd_tier->block_bytes();
+        st.host.l2_sp_shift = (int32_t) sp_shift;
+        st.host.l2_sp_mask = (int32_t) (psp - 1);
+        st.host.l2_pages_per_sp = (int32_t) psp;
+        if (st.kv_hybrid) {
+            st.host.l2_off_k = 0;
+            st.host.l2_off_k_scale = q8_codes;
+            st.host.l2_off_v = q8_codes + q8_scales;
+            st.host.l2_off_v_scale = q8_codes;
+        } else if (st.kv_q4) {
+            st.host.l2_off_k = 0;
+            st.host.l2_off_v = q4_bytes;
+        } else if (st.kv_int8) {
+            st.host.l2_off_k = 0;
+            st.host.l2_off_v = q8_codes;
+            st.host.l2_off_k_scale = 2 * q8_codes;
+            st.host.l2_off_v_scale = 2 * q8_codes + q8_scales;
+        } else {
+            st.host.l2_off_k = 0;
+            st.host.l2_off_v = f16_bytes;
+        }
+        const int32_t safe_sp = std::max<int32_t>(1, g_kv_ssd_tier->num_l2_superpages() / 2);
+        st.host.l2_max_chunk_blocks = (int32_t) std::min<int64_t>(2048, (int64_t) safe_sp * (int64_t) psp);
+        st.host.l2_ensure_fn = kv_ssd_ensure_cb;
+        st.host.l2_write_fn = kv_ssd_write_cb;
+        st.host.l2_write_batch_fn = kv_ssd_write_batch_cb;
+        st.host.l2_ctx = g_kv_ssd_tier;
+        st.host.l2_layer = lid;
+        st.host.l2_miss_cap = (int32_t) p.slots;
+        st.host.l2_ctl_host = (int32_t*) kv_host_alloc(64);
+        st.host.l2_miss_host = (int32_t*) kv_host_alloc((size_t) p.slots * sizeof(int32_t));
+    } else if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
         uint8_t* h = nullptr;
@@ -1023,7 +1242,13 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     // A streamed state starts over with nothing resident. Its host copy is not cleared (GBs over PCIe per new
     // conversation): no reader names a cell before this sequence has written it, and a block copied in whole
     // carries the unwritten cells past the end, which nothing reads.
-    if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream);
+    if (st.kv_mode == 1) {
+        strata::kernels::kv_stream_reset(st.map, stream);
+        if (st.host.l2_ctx != nullptr) {
+            kv_ssd_sync_stream_cb(stream);
+            static_cast<KvSsdTier*>(st.host.l2_ctx)->reset_layer(st.host.l2_layer);
+        }
+    }
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
@@ -1238,6 +1463,12 @@ if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n
 // EVERY ENTRY POINT FROM HERE ON IS THE CAPTURABLE ONE: the per-token counts come from `st.step` and every
 // launch is sized from a capacity in `st`/`b`, so this sequence can be captured and replayed.  The
 // host-scalar wrappers would be correct here today and silently wrong in a graph.
+if (st.kv_mode == 1 && st.host.l2_ctx != nullptr) {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing((cudaStream_t) stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
+        qsa_kv_ssd_prepare_write_layer(st, pos, 1, s.page_size, stream);
+    }
+}
 if (st.kv_hybrid) {
     // K8V4: only V is rotated (kv_q4.hpp's H); the scores pair unrotated q with unrotated INT8 K, and the
     // output - a mix of rotated values - is rotated back after attention. Each append/gather call folds the

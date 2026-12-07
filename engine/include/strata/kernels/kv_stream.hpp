@@ -38,7 +38,28 @@ struct KvHostPools {
     uint16_t* v_scale = nullptr;
     uint8_t* k_q4 = nullptr;      ///< q4_0 mode (kv_q4.hpp): block_q4_0 codes, 144 B per cell and head
     uint8_t* v_q4 = nullptr;
-    bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr; }
+    // MFlashKV-style L2 RAM + NVMe L3 SSD tier bridge (optional; null when using full-context pinned RAM)
+    uint8_t* l2_pool = nullptr;          ///< device-mapped UVA base of L2 superpage pool (Block-Major / AoS)
+    const int32_t* l2_page_table = nullptr; ///< device-mapped [n_blocks] -> L2 logical page idx, or -1
+    int32_t l2_sp_stride = 0;            ///< bytes per superpage in L2 pool (sector-aligned)
+    int32_t l2_block_bytes = 0;          ///< bytes per logical block inside a superpage
+    int32_t l2_sp_shift = 0;             ///< log2(pages_per_superpage)
+    int32_t l2_sp_mask = 0;              ///< pages_per_superpage - 1
+    int32_t l2_pages_per_sp = 0;         ///< pages_per_superpage
+    int32_t l2_off_k = 0;                ///< byte offset within block for K codes (or fp16 K)
+    int32_t l2_off_v = 0;                ///< byte offset within block for V codes (or fp16 V)
+    int32_t l2_off_k_scale = 0;          ///< byte offset within block for K scales (q8/hybrid)
+    int32_t l2_off_v_scale = 0;          ///< byte offset within block for V scales (q8)
+    int32_t l2_max_chunk_blocks = 2048;  ///< safe chunk size for kv_stage_from_host / kv_ring_restore
+    void (*l2_ensure_fn)(void* ctx, int layer, const int32_t* miss_blocks, int n_miss) = nullptr;
+    void (*l2_write_fn)(void* ctx, int layer, int32_t lp, const uint8_t* const* planes, const int64_t* lens, int n_planes) = nullptr;
+    void (*l2_write_batch_fn)(void* ctx, int layer, int32_t b0, int32_t count, const uint8_t* const* planes, const int64_t* lens, int n_planes) = nullptr;
+    void* l2_ctx = nullptr;
+    int l2_layer = 0;
+    int32_t* l2_ctl_host = nullptr;      ///< 1-int pinned host buffer for ctl[2] (n_miss)
+    int32_t* l2_miss_host = nullptr;     ///< n_slots pinned host buffer for miss_block[]
+    int32_t l2_miss_cap = 0;
+    bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr || l2_pool != nullptr; }
 };
 
 /// The KV storage format, for the functions below that move whole blocks (`fmt`): fp16, int8 (+ scales), q4_0, and
@@ -54,11 +75,35 @@ enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2, kKvHybrid = 3 };
 inline KvHostPools kv_hybrid_k_half(const KvHostPools& h) {
     KvHostPools r;
     r.k_q = h.k_q; r.v_q = h.k_q; r.k_scale = h.k_scale; r.v_scale = h.k_scale;
+    if (h.l2_pool != nullptr) {
+        r.l2_pool = h.l2_pool;
+        r.l2_page_table = h.l2_page_table;
+        r.l2_sp_stride = h.l2_sp_stride;
+        r.l2_block_bytes = h.l2_block_bytes;
+        r.l2_sp_shift = h.l2_sp_shift;
+        r.l2_sp_mask = h.l2_sp_mask;
+        r.l2_pages_per_sp = h.l2_pages_per_sp;
+        r.l2_off_k = h.l2_off_k;
+        r.l2_off_v = h.l2_off_k;
+        r.l2_off_k_scale = h.l2_off_k_scale;
+        r.l2_off_v_scale = h.l2_off_k_scale;
+    }
     return r;
 }
 inline KvHostPools kv_hybrid_v_half(const KvHostPools& h) {
     KvHostPools r;
     r.k_q4 = h.v_q4; r.v_q4 = h.v_q4;
+    if (h.l2_pool != nullptr) {
+        r.l2_pool = h.l2_pool;
+        r.l2_page_table = h.l2_page_table;
+        r.l2_sp_stride = h.l2_sp_stride;
+        r.l2_block_bytes = h.l2_block_bytes;
+        r.l2_sp_shift = h.l2_sp_shift;
+        r.l2_sp_mask = h.l2_sp_mask;
+        r.l2_pages_per_sp = h.l2_pages_per_sp;
+        r.l2_off_k = h.l2_off_v;
+        r.l2_off_v = h.l2_off_v;
+    }
     return r;
 }
 

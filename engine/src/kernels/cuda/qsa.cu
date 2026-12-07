@@ -139,6 +139,16 @@ __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __rest
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
         host.k_pool[row * head_dim + d] = f16_from_f32(kcur[i]);
         host.v_pool[row * head_dim + d] = f16_from_f32(vcur[i]);
+    } else if (host.l2_pool != nullptr && host.l2_page_table != nullptr) {
+        const int32_t lp = __ldg(host.l2_page_table + (pos / page_size));
+        if (lp >= 0) {
+            uint8_t* blk = host.l2_pool
+                + (long long) (lp >> host.l2_sp_shift) * (long long) host.l2_sp_stride
+                + (long long) (lp & host.l2_sp_mask) * (long long) host.l2_block_bytes;
+            const long long row = (long long) h * page_size + (pos % page_size);
+            reinterpret_cast<uint16_t*>(blk + host.l2_off_k)[row * head_dim + d] = f16_from_f32(kcur[i]);
+            reinterpret_cast<uint16_t*>(blk + host.l2_off_v)[row * head_dim + d] = f16_from_f32(vcur[i]);
+        }
     }
 }
 

@@ -73,6 +73,17 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
         (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
+    } else if (host.l2_pool != nullptr && host.l2_page_table != nullptr) {
+        const int32_t lp = __ldg(host.l2_page_table + (pos / page_size));
+        if (lp >= 0) {
+            uint8_t* blk = host.l2_pool
+                + (long long) (lp >> host.l2_sp_shift) * (long long) host.l2_sp_stride
+                + (long long) (lp & host.l2_sp_mask) * (long long) host.l2_block_bytes;
+            const long long row = (long long) h * page_size + (pos % page_size);
+            reinterpret_cast<int8_t*>(blk + (is_v ? host.l2_off_v : host.l2_off_k))[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+            if (t == 0)
+                reinterpret_cast<uint16_t*>(blk + (is_v ? host.l2_off_v_scale : host.l2_off_k_scale))[row * groups + g] = sbits;
+        }
     }
 }
 

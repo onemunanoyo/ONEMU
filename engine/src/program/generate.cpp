@@ -838,6 +838,9 @@ struct Options {
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
     bool kv_given = false;             ///< --kv was on the command line (the Metal build says what its int8-only KV does with another value)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
+    std::string kv_tier = "ram";       ///< MFlashKV-style KV backing tier: ram (default) or ssd
+    uint64_t kv_cache_mb = 512;        ///< L2 pinned RAM pool MiB when --kv-tier ssd
+    std::string kv_ssd_path;           ///< NVMe backing file path when --kv-tier ssd
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
@@ -4075,6 +4078,9 @@ int main(int argc, char** argv) {
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") { o.kv = next("--kv"); o.kv_given = true; }
         else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
+        else if (a == "--kv-tier") o.kv_tier = next("--kv-tier");
+        else if (a == "--kv-cache-mb") o.kv_cache_mb = (uint64_t) std::atoll(next("--kv-cache-mb"));
+        else if (a == "--kv-ssd-path") o.kv_ssd_path = next("--kv-ssd-path");
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
         else if (a == "--stream-token") o.stream_token = true;
@@ -5247,6 +5253,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
+    if (o.kv_tier == "ssd") {
+        const std::string ssd_file = o.kv_ssd_path.empty() ? (o.pack + "/strata_kv_tier.kv") : o.kv_ssd_path;
+        strata::core::qsa_set_kv_ssd_tier(true, ssd_file, o.kv_cache_mb, 16, std::max(1, o.batch));
+    }
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
@@ -24310,6 +24320,9 @@ int main(int argc, char** argv) {
                         (long long) req_offload, chain_txt, (long long) req_chunk,
                         (long long) (sp.chain_experts_streamed() - streamed0));
             std::fflush(stdout);
+            if (strata::core::qsa_kv_ssd_enabled()) {
+                strata::core::qsa_kv_ssd_print_stats(/*reset_after=*/true);
+            }
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
