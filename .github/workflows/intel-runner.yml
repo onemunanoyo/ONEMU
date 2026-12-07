@@ -2,15 +2,6 @@ name: Intel runner
 
 on:
   workflow_dispatch:
-    inputs:
-      job:
-        description: "which job: hy4 (the Hy4-Flash checks), inkling (Inkling 2 Mini 0.2.23 gates: SQv2-20, GSQ-RCO-IQ3_S, UD-Q4_K_XL + DFlash 2 + STRATA_INK_INTELARC) inkspeed (Inkling speed: branch against 96113f298) or inkmix (Inkling mix and router groups split per kernel, UD-Q4_K_XL, branch against 5ef71af9b)"
-        required: false
-        default: "hy4"
-        type: choice
-        options: [hy4, inkling, inkspeed, inkmix]
-  push:
-    branches: [ci/intel-runner]
 
 permissions:
   contents: read
@@ -18,6 +9,9 @@ permissions:
 concurrency:
   group: intel-runner-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  GIT_DEFAULT_HASH: sha256
 
 jobs:
   b70-hy4-sycl-verify:
@@ -30,7 +24,7 @@ jobs:
       SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
       REQUESTS_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 10
@@ -317,7 +311,7 @@ jobs:
       HF_UNSLOTH: https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/8078d149286eec7193795413b9e0643da6d11fa1
       HF_DFLASH2: https://huggingface.co/strata-engine/Inkling-2-Mini-DFlash2/resolve/04ecd36faef74e696f0a7b6b3c119264442a6234
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 1
@@ -431,7 +425,7 @@ jobs:
       SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
       REQUESTS_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 20
@@ -457,7 +451,7 @@ jobs:
       SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
       REQUESTS_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 20

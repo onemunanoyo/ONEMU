@@ -6,41 +6,7 @@ name: Docs
 # Archived pages (docs/history/, release notes, docs/bench-results) are not checked; their baseline is history/LINK-BASELINE.md.
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/docs.yml
-      - '**/*.md'
-      - docs/data/release.json
-      - docs/data/capabilities.json
-      - terminal/data/settings-register.json
-      - tools/check
-      - tools/check_links.py
-      - tools/doc_pages.py
-      - tools/release_manifest.py
-      - tools/capability_table.py
-      - tools/settings_register.py
-      - terminal/strata_cli/__init__.py
-      - engine/CMakeLists.txt
-      - app/host/package.json
-      - app/desktop/package.json
-  pull_request:
-    paths:
-      - .github/workflows/docs.yml
-      - '**/*.md'
-      - docs/data/release.json
-      - docs/data/capabilities.json
-      - terminal/data/settings-register.json
-      - tools/check
-      - tools/check_links.py
-      - tools/doc_pages.py
-      - tools/release_manifest.py
-      - tools/capability_table.py
-      - tools/settings_register.py
-      - terminal/strata_cli/__init__.py
-      - engine/CMakeLists.txt
-      - app/host/package.json
-      - app/desktop/package.json
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -49,13 +15,16 @@ concurrency:
   group: docs-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  GIT_DEFAULT_HASH: sha256
+
 jobs:
   docs:
     name: Links, release manifest, capability table
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5

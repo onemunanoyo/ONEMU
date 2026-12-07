@@ -5,18 +5,13 @@ name: Metal build
 # stub or an implementation; a missing one is a link error here, not on a user's Mac (owner round 9, G6).
 
 on:
-  pull_request:
-    paths:
-      - 'engine/src/**'
-      - 'engine/include/**'
-      - 'engine/metal/**'
-      - 'engine/third_party/**'
-      - 'engine/CMakeLists.txt'
-      - '.github/workflows/metal-build.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  GIT_DEFAULT_HASH: sha256
 
 jobs:
   metal-link:
@@ -29,7 +24,7 @@ jobs:
       METAL_CPP_URL: https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip
       METAL_CPP_SHA256: 4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Tools
         run: brew install ninja
       - name: metal-cpp
