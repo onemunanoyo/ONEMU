@@ -9,7 +9,7 @@ Example:
       --ple /path/to/model-00002-of-00002.gguf \
       --profile /path/to/expert-profile-40x256.bin \
       --mtp /path/to/mtp-rt-dec7-iq4nl \
-      --kv k8v4 --l2-mb 1536 --depths 64 65536 131072 262144
+      --kv k8v4 --l2-mb 2048 --depths 64 65536 131072 262144
 """
 from __future__ import annotations
 
@@ -75,7 +75,7 @@ def main() -> None:
     ap.add_argument("--kv", default="k8v4", choices=("k8v4", "q4_0", "int8", "fp16"))
     ap.add_argument("--max-context", type=int, default=1048576)
     ap.add_argument("--kv-resident", type=int, default=4096)
-    ap.add_argument("--l2-mb", type=int, default=1536)
+    ap.add_argument("--l2-mb", type=int, default=2048)
     ap.add_argument("--prefill", default="512")
     ap.add_argument("--vram-reserve-mib", type=int, default=1536)
     ap.add_argument("--spec", type=int, default=3)

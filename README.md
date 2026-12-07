@@ -2,7 +2,7 @@
 
 **Bit-exact 3-tier NVMe KV cache (`VRAM L1 -> Pinned RAM Exact-LRU L2 -> DirectFile NVMe L3`) built on [Strata](https://github.com/Niko1221/Strata), running 35B MoE (`Qwen4-35B-A3B`) at 1M context (`ctx=1,048,576`) with K8V4 + MTP on an 8 GB VRAM GPU.**
 
-> 🇯🇵 **日本語概要**: RTX 5060（8 GB VRAM）＋ 32 GB RAM の一般的なコンシューマ PC で、35B MoE モデルを **1M コンテキスト確保・高精度 K8V4 KV キャッシュ・MTP 投機デコード有効** のまま **RAM 版と 100% ビット完全一致** で動かすための MFlashKV 風 3 階層 NVMe KV ページャ実装です。131K で **78.7 tok/s**、NVMe オーバーフローが発生する 256K でも **42.9 tok/s** を実測しています。
+> 🇯🇵 **日本語概要**: RTX 5060（8 GB VRAM）＋ 32 GB RAM の一般的なコンシューマ PC で、35B MoE モデルを **1M コンテキスト確保・高精度 K8V4 KV キャッシュ・MTP 投機デコード有効** のまま **RAM 版と 100% ビット完全一致** で動かすための MFlashKV 風 3 階層 NVMe KV ページャ実装です。131K で **78.7 tok/s**、256K で **52.5 tok/s**（L2=2.0 GiB）／**42.9 tok/s**（L2=1.5 GiB・NVMe オーバーフロー時）を実測しています。
 >
 > Upstream Strata documentation is preserved at [docs/STRATA_UPSTREAM_README.md](docs/STRATA_UPSTREAM_README.md).
 
@@ -21,8 +21,9 @@ Measured on **Windows 11 x64 / NVIDIA RTX 5060 (8 GB VRAM, `sm_120`) / 32 GB Sys
 | **Stock Strata (`ram`)** | **1,048,576 (1M)** | **7.97 GiB** (+1G MTP) | **0 GiB (SSD spill!)** | **0** | **3.11 tok/s** | *(~1 hr prefill)* | *(impractical)* | *(impractical)* |
 | **MFlashKV (`ssd`, L2=512M)** | **1,048,576 (1M)** | **0.50 GiB** | **19.92 GiB (100% RAM)** | **64** (128 MiB) | **83.68 tok/s** | **76.96 tok/s** | **53.94 tok/s** | — |
 | **MFlashKV (`ssd`, L2=1.5G)** | **1,048,576 (1M)** | **1.50 GiB** | **19.92 GiB (100% RAM)** | **62** (124 MiB) | *(~83 tok/s)* | *(~77 tok/s)* | **78.69 tok/s** | **42.85 tok/s** *(NVMe overflow)* |
+| **MFlashKV (`ssd`, L2=2.0G)** | **1,048,576 (1M)** | **2.00 GiB** | **19.92 GiB (100% RAM)** | **60** (119 MiB) | **81.59 tok/s** | *(~77 tok/s)* | *(~79 tok/s)* | **52.46 tok/s** *(L2 hit 99.4%)* |
 
-> **Why this matters**: On a 32 GB RAM machine, requesting `--max-context 1048576` on stock Strata pins 7.97 GiB of KV + ~1 GiB of MTP host backup, starving the 19.92 GiB MoE expert arena (`arena_mib=0`) and collapsing decode from **89.45 → 3.11 tok/s** (reading 49.3 GB from SSD just for 128 tokens at a 64-token prompt). **Jimoto-no-MFlashKV eliminates the 1M RAM cliff completely — 26.9× faster at 1M context (3.11 → 83.68 tok/s)**, holding **97% of Stock 262K's speed at 131K (78.69 vs 81.38 tok/s)** and sustaining **42.85 tok/s at 262K** even while spilling active KV onto NVMe.
+> **Why this matters**: On a 32 GB RAM machine, requesting `--max-context 1048576` on stock Strata pins 7.97 GiB of KV + ~1 GiB of MTP host backup, starving the 19.92 GiB MoE expert arena (`arena_mib=0`) and collapsing decode from **89.45 → 3.11 tok/s** (reading 49.3 GB from SSD just for 128 tokens at a 64-token prompt). **Jimoto-no-MFlashKV eliminates the 1M RAM cliff completely — 26.9× faster at 1M context (3.11 → 83.68 tok/s)**, holding **97% of Stock 262K's speed at 131K (78.69 vs 81.38 tok/s)** and sustaining **52.46 tok/s at 262K** (`L2=2.0 GiB`, only 54 ms total NVMe overhead) or **42.85 tok/s** (`L2=1.5 GiB`) even while spilling active KV onto NVMe.
 
 ### Detailed 1M-Context K8V4 Curve & NVMe Breakdown (`--max-context 1048576`)
 
@@ -33,6 +34,7 @@ Measured on **Windows 11 x64 / NVIDIA RTX 5060 (8 GB VRAM, `sm_120`) / 32 GB Sys
 | **131,072 tok** (2× L2 overflow) | 512 MiB | 505.6 tok/s | **53.94 tok/s** | 79 / 82 (96.3%) | 83.32% | 303.5 ms |
 | **131,072 tok** | **1,536 MiB** | 573.2 tok/s | **78.69 tok/s** | 88 / 90 (97.8%) | 100.00% | 12.2 ms |
 | **262,144 tok (256K)** (2.08 GiB KV > L2) | **1,536 MiB** | 448.7 tok/s | **42.85 tok/s** | 73 / 95 (76.8%) | **92.11%** | **328.8 ms** (2.57 ms/tok) |
+| **262,144 tok (256K)** (near-full L2) | **2,048 MiB** | **498.2 tok/s** | **52.46 tok/s** | 66 / 90 (73.3%) | **99.37%** | **54.2 ms** (0.42 ms/tok) |
 
 ### Bit-Exact Verification (`--kv-tier ram` vs `--kv-tier ssd`)
 
@@ -118,10 +120,10 @@ python .\terminal\tools\qwen4_mtp_rt.py `
   -Ple     "path\to\model-00002-of-00002.gguf" `
   -Profile "path\to\expert-profile-40x256.bin" `
   -Mtp     ".\mtp-rt-dec7-iq4nl" `
-  -KvCacheMb 1536
+  -KvCacheMb 2048
 ```
 
-> **Tip**: Always keep `-Prefill 512` (the script default) on 8 GB GPUs at 1M context; `--prefill auto` selects larger chunks that can spill into WDDM shared memory.
+> **Tip**: Always keep `-Prefill 512` (the script default) on 8 GB GPUs at 1M context; `--prefill auto` selects larger chunks that can spill into WDDM shared memory. On 32 GB RAM hosts, `-KvCacheMb 2048` is the sweet spot (lower to `1536` if other apps consume extra RAM).
 
 ### 4. Reproduce Benchmarks & Bit-Exact Parity Yourself
 
@@ -134,7 +136,7 @@ python .\scripts\mflashkv\bench_1m_curve.py `
   --ple "path\to\model-00002-of-00002.gguf" `
   --profile "path\to\expert-profile-40x256.bin" `
   --mtp ".\mtp-rt-dec7-iq4nl" `
-  --kv k8v4 --l2-mb 1536 --depths 64 65536 131072 262144
+  --kv k8v4 --l2-mb 2048 --depths 64 65536 131072 262144
 
 # Bit-exact RAM vs SSD parity + FNV-1a NVMe CRC test:
 python .\scripts\mflashkv\test_parity.py `
