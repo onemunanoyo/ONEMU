@@ -10,7 +10,20 @@
 
 ## Highlights & Measured Benchmarks
 
-Measured on **Windows 11 x64 / NVIDIA RTX 5060 (8 GB VRAM, `sm_120`) / 32 GB System RAM / Gen4 NVMe SSD** with `Qwen4-35B-A3B` (`UD-Q4_K_XL`, 19.92 GiB MoE arena fully resident in RAM) + updated Dec 7 Unsloth MTP packed as `iq4_nl` (543 MiB VRAM), **`--max-context 1048576`**, **`--kv k8v4`**, **`--kv-resident 4096`**, **`--prefill 512`**:
+Measured on **Windows 11 x64 / NVIDIA RTX 5060 (8 GB VRAM, `sm_120`) / 32 GB System RAM / Gen4 NVMe SSD** with `Qwen4-35B-A3B` (`UD-Q4_K_XL`, 19.92 GiB MoE arena) + updated Dec 7 Unsloth MTP packed as `iq4_nl` (543 MiB VRAM), **`--kv k8v4`**, **`--kv-resident 4096`**, **`--prefill 512`**, identical prompts (`128` generated tokens):
+
+### Head-to-Head: Stock Strata (`--kv-tier ram`) vs Jimoto-no-MFlashKV (`--kv-tier ssd`)
+
+| Configuration | `--max-context` | Pinned KV RAM | MoE RAM Arena | VRAM Expert Slots | Depth 64 | Depth 65K | Depth 131K | Depth 262K |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Stock Strata (`ram`)** | **262,144 (262K)** | 1.99 GiB | 19.92 GiB (100% RAM) | 512 (1009 MiB) | **89.45 tok/s** | **82.99 tok/s** | **81.38 tok/s** | *(262K cap)* |
+| **Stock Strata (`ram`)** | **1,048,576 (1M)** | **7.97 GiB** (+1G MTP) | **0 GiB (SSD spill!)** | **0** | **3.11 tok/s** | *(~1 hr prefill)* | *(impractical)* | *(impractical)* |
+| **MFlashKV (`ssd`, L2=512M)** | **1,048,576 (1M)** | **0.50 GiB** | **19.92 GiB (100% RAM)** | **64** (128 MiB) | **83.68 tok/s** | **76.96 tok/s** | **53.94 tok/s** | — |
+| **MFlashKV (`ssd`, L2=1.5G)** | **1,048,576 (1M)** | **1.50 GiB** | **19.92 GiB (100% RAM)** | **62** (124 MiB) | *(~83 tok/s)* | *(~77 tok/s)* | **78.69 tok/s** | **42.85 tok/s** *(NVMe overflow)* |
+
+> **Why this matters**: On a 32 GB RAM machine, requesting `--max-context 1048576` on stock Strata pins 7.97 GiB of KV + ~1 GiB of MTP host backup, starving the 19.92 GiB MoE expert arena (`arena_mib=0`) and collapsing decode from **89.45 → 3.11 tok/s** (reading 49.3 GB from SSD just for 128 tokens at a 64-token prompt). **Jimoto-no-MFlashKV eliminates the 1M RAM cliff completely — 26.9× faster at 1M context (3.11 → 83.68 tok/s)**, holding **97% of Stock 262K's speed at 131K (78.69 vs 81.38 tok/s)** and sustaining **42.85 tok/s at 262K** even while spilling active KV onto NVMe.
+
+### Detailed 1M-Context K8V4 Curve & NVMe Breakdown (`--max-context 1048576`)
 
 | Context Depth | L2 Pinned RAM | Prefill | **Decode (pure)** | MTP Accepted | Decode L2 Hit | Decode NVMe Overhead |
 |---:|---:|---:|---:|---:|---:|---:|
