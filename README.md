@@ -1,253 +1,165 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
-    <img src="app/host/public/brand/strata-lockup-light.svg" alt="Strata" width="340">
-  </picture>
-</p>
+# Jimoto-no-MFlashKV
 
-<h3 align="center">Run powerful AI on your own computer.</h3>
-<p align="center">Chat, code and work with images, locally.</p>
+**Bit-exact 3-tier NVMe KV cache (`VRAM L1 -> Pinned RAM Exact-LRU L2 -> DirectFile NVMe L3`) built on [Strata](https://github.com/Niko1221/Strata), running 35B MoE (`Qwen4-35B-A3B`) at 1M context (`ctx=1,048,576`) with K8V4 + MTP on an 8 GB VRAM GPU.**
 
-<p align="center">
-  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
-  <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
-  <a href="#help">Help</a> · <a href="#support-strata">Support</a>
-</p>
+> 🇯🇵 **日本語概要**: RTX 5060（8 GB VRAM）＋ 32 GB RAM の一般的なコンシューマ PC で、35B MoE モデルを **1M コンテキスト確保・高精度 K8V4 KV キャッシュ・MTP 投機デコード有効** のまま **RAM 版と 100% ビット完全一致** で動かすための MFlashKV 風 3 階層 NVMe KV ページャ実装です。131K で **78.7 tok/s**、NVMe オーバーフローが発生する 256K でも **42.9 tok/s** を実測しています。
+>
+> Upstream Strata documentation is preserved at [docs/STRATA_UPSTREAM_README.md](docs/STRATA_UPSTREAM_README.md).
 
-<p align="center">
-  <a href="https://github.com/Niko1221/Strata/releases/latest"><img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="MIT license"></a>
-  <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=fff" alt="Sponsor Strata on GitHub Sponsors"></a>
-  <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Support Strata on Buy Me a Coffee"></a>
-</p>
+---
 
-<p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
+## Highlights & Measured Benchmarks
 
-**Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
+Measured on **Windows 11 x64 / NVIDIA RTX 5060 (8 GB VRAM, `sm_120`) / 32 GB System RAM / Gen4 NVMe SSD** with `Qwen4-35B-A3B` (`UD-Q4_K_XL`, 19.92 GiB MoE arena fully resident in RAM) + updated Dec 7 Unsloth MTP packed as `iq4_nl` (543 MiB VRAM), **`--max-context 1048576`**, **`--kv k8v4`**, **`--kv-resident 4096`**, **`--prefill 512`**:
 
-## Models
+| Context Depth | L2 Pinned RAM | Prefill | **Decode (pure)** | MTP Accepted | Decode L2 Hit | Decode NVMe Overhead |
+|---:|---:|---:|---:|---:|---:|---:|
+| **64 tok** | 512 MiB | 112.6 tok/s | **83.68 tok/s** | 81 / 81 (100%) | 100.00% | 0.31 ms |
+| **65,536 tok** | 512 MiB | 637.1 tok/s | **76.96 tok/s** | 79 / 83 (95.2%) | 99.62% | 18.5 ms |
+| **131,072 tok** (2× L2 overflow) | 512 MiB | 505.6 tok/s | **53.94 tok/s** | 79 / 82 (96.3%) | 83.32% | 303.5 ms |
+| **131,072 tok** | **1,536 MiB** | 573.2 tok/s | **78.69 tok/s** | 88 / 90 (97.8%) | 100.00% | 12.2 ms |
+| **262,144 tok (256K)** (2.08 GiB KV > L2) | **1,536 MiB** | 448.7 tok/s | **42.85 tok/s** | 73 / 95 (76.8%) | **92.11%** | **328.8 ms** (2.57 ms/tok) |
 
-We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
+### Bit-Exact Verification (`--kv-tier ram` vs `--kv-tier ssd`)
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
+Tested under forced heavy NVMe thrashing (`--kv-resident 4096`, `--kv-cache-mb 32`, `--pcie-frac 0`, 2 consecutive requests in `--serve`, `STRATA_KV_SSD_VERIFY=1` FNV-1a round-trip CRC):
+- **`k8v4`**: **128 / 128 tokens 100% bit-exact** (29,933 NVMe reads, 3,120 QD=32 writes, 12 partial-superpage RMW reads, **0 CRC errors**)
+- **`q4_0`**: **128 / 128 tokens 100% bit-exact**
+- **CPU + NVMe unit test (`kv_ssd_tier_test`)**: Suite 1 (`Q4_0` 120/120 PASS) + Suite 2 (`K8V4` SoA→AoS planes, QD=32 eviction, partial-superpage RMW, `prepare_write_all_layers`, isolated `reset_layer`: 64/64 PASS)
 
-| Pack | Size | Made for |
-| --- | --- | --- |
-| **Strata Compact** | 11.49 GB | 12 GiB graphics card |
-| **Strata Balanced** | 22.64 GB | 24 GiB graphics card |
-| **Strata Ultra** | 28.08 GB | 32 GiB graphics card |
+---
 
-**Unsloth:** UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS.
+## Architecture Overview
 
-Every pack starts on a 6 GiB graphics card or a Mac with 16 GiB, and runs faster with more memory.
-
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
-
-</details>
-
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b></summary>
-
-| Provider | Choices |
-| --- | --- |
-| **ISTA-DASLab · recommended** | Q2\_0, IQ2\_XS, IQ3\_XXS, IQ3\_S. [Coder: IQ1\_M](docs/MODELS.md#coder) for coding. |
-| **Unsloth** | UD-IQ4\_XS, UD-Q4\_K\_XL, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0 |
-| **Gyro · agentionai** | [Gyro-S, Gyro-M](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF). Lower memory use but slower. |
-| **Other options** | [Swift 1.5](docs/MODELS.md#swift-15), [NVFP4](docs/NVFP4.md), [OrcaRouter](docs/ORCA.md) |
-
-[Compare sizes, memory needs and compatibility](docs/MODELS.md).
-
-</details>
-
-<details>
-<summary><img src="docs/media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4-Flash</b></summary>
-
-| Pack | Your RAM | Graphics card |
-| --- | --- | --- |
-| **SQ-64** | 64 GiB | 8, 12 or 16 GiB |
-| **SQ-96** | 96 GiB | 8 or 12 GiB |
-| **SQ-128** | 128 GiB | 8 or 12 GiB |
-
-The number in the name is the RAM the pack is made for.
-
-[Hy4-Flash packs on Hugging Face](https://huggingface.co/strata-engine/Hy4-Flash-Strata)
-
-</details>
-
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B · Ornith-1.5-35B-A3B</b></summary>
-
-**Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. These are the currently documented packs for this model.
-
-**Ornith AI (MIT):** Q4_K_M, Q5_K_M, Q6_K, Q8_0. The same architecture and engine path as Qwen3.6-35B-A3B. Catalog entry from eSPiYa's patch.
-
-[Model guide and compatibility](docs/QWEN36.md) · [Ornith sizes and setup](docs/MODELS.md#ornith-15-35b-a3b)
-
-</details>
-
-<details>
-<summary><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/thinking-machines-white.png"><img src="docs/media/models/thinking-machines.png" height="22" alt="Thinking Machines" align="middle"></picture> &nbsp;<b>Inkling 2 Mini</b></summary>
-
-| Provider | Choices |
-| --- | --- |
-| **Strata** | SQ-20 (19.37 GB), SQ-15 (14.35 GB), SQ-10 (10.47 GB) |
-| **GSQ-RCO** | IQ3\_S (11.43 GB) |
-| **Unsloth** | UD-Q4\_K\_XL (17.63 GB) |
-
-SQ-20 is made for a 24 GiB graphics card, SQ-15 for 16 GiB and SQ-10 for 12 GiB. A 4 GiB card is enough to start.
-
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [GSQ-RCO GGUF file](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) · [Unsloth GGUF files](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
-
-</details>
-
-<a id="the-other-sizes"></a>
-
-Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-memory).
-
-## Install
-
-<a id="option-a-the-strata-app"></a>
-
-### Desktop app
-
-**[Download Strata for Windows, Linux or Mac →](https://github.com/Niko1221/Strata/releases/latest)**
-
-Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
-downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
-
-<sub>Files: `Strata-0.2.28-windows-x64-setup.exe` · `Strata-0.2.28-linux-x86_64.AppImage` · `Strata-0.2.28-macos-arm64.dmg`</sub>
-
-<p align="center">
-  <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
-  <br><sub>Chat, files and a live preview in one window.</sub>
-</p>
-
-<a id="option-b-the-terminal-one-line"></a>
-
-### Terminal app
-
-Prefer the terminal? Install Strata, then run **`strata launch`**.
-
-<details open>
-<summary><b>Install commands</b></summary>
-
-**Linux / Mac**
-
-```sh
-curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
+```text
++-------------------------------------------------------------------+
+| VRAM L1 (--kv-resident 4096)                                      |
+|   32 MiB total for 10 QSA layers (K8V4)                           |
+|   + Reclaimed 256 MiB float64 RoPE table -> MTP + VRAM experts    |
++-----------------------------^-------------------------------------+
+                              | PCIe UVA / Coalesced uint4 copy
++-----------------------------v-------------------------------------+
+| Pinned RAM L2 (--kv-cache-mb 512..2048, Global Exact-LRU)         |
+|   Fixed-address CUDA-Graph-safe pool + per-layer page table       |
+|   Block-Major (AoS) superpages (M=16 blocks = 64 cells):          |
+|     Q4_0 : 36 KiB (0.0% pad) | K8V4 : 52 KiB (1.9% pad)           |
+|     INT8 : 68 KiB (3.0% pad) | FP16 : 128 KiB (0.0% pad)          |
++-----------------------------^-------------------------------------+
+                              | DirectFile Overlapped IOCP (QD=32)
+                              | Condition-variable I/O wake (verify.cpp)
++-----------------------------v-------------------------------------+
+| NVMe L3 (--kv-ssd-path, unbuffered FILE_FLAG_NO_BUFFERING)        |
+|   5.63 GiB (Q4_0) / 8.12 GiB (K8V4) at 1,048,576 context          |
++-------------------------------------------------------------------+
 ```
 
-**Windows PowerShell**
+Key engineering pieces:
+- **Zero-approximation AoS superpage tiering** across all 4 Strata KV formats (`Q4_0`, `K8V4`, `INT8`, `FP16`) with exact partial-superpage Read-Modify-Write (`layer_gen` / `sp_written_gen`), UVA decode writeback pinning (`prepare_write_all_layers`), and isolated per-layer `reset_layer()`.
+- **1M-context VRAM reclamation**: skips unused float64 RoPE tables when native RoPE is active (+256 MiB VRAM) and skips full-context pinned host backup for the MTP ring under `--kv-tier ssd` (+1.0 GiB RAM), keeping all MoE experts resident in RAM while unlocking MTP + VRAM expert cache slots on 8 GB GPUs.
+- **High-throughput Windows NVMe I/O**: QD=32 parallel cold dirty writeback in `acquire_slot`, persistent pinned host staging in `kv_unstage_to_host`, and condition-variable `wait_io_idle` wakeup in `verify.cpp` to eliminate Windows IOCP starvation without timer-tick sleep overhead.
+
+---
+
+## Quick Start (Windows + CUDA)
+
+### Prerequisites
+- Windows 11 x64, NVIDIA GPU (tested on RTX 5060 `sm_120`, 8 GB VRAM), 32 GB RAM recommended for 35B MoE
+- Visual Studio 2022 Build Tools (`Desktop development with C++`) + Ninja
+- NVIDIA CUDA Toolkit (tested with CUDA 13.5)
+- Python 3.10+ (for benchmark / parity / MTP conversion scripts)
+
+### 1. Clone, Build & Run Unit Tests (One Command)
 
 ```powershell
-irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
+git clone https://github.com/onemunanoyo/Jimoto-no-MFlashKV.git
+cd Jimoto-no-MFlashKV
+
+# Build strata.exe AND run standalone CPU + DirectFile NVMe unit tests:
+.\scripts\mflashkv\build_windows.ps1 -RunUnitTest
 ```
 
-On Windows, open a new terminal afterwards. Then:
-
-```sh
-strata launch
+To run only the standalone NVMe unit test + 1M trace microbenchmark without needing a model download:
+```powershell
+.\scripts\mflashkv\build_windows.ps1 -UnitTestOnly
 ```
 
-Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL_LAUNCH.md).
+### 2. (Recommended) Pack the Updated Unsloth MTP Draft Head as `iq4_nl`
 
-</details>
+Packing the standalone `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` from `unsloth/Qwen4-35B-A3B-GGUF` into Strata's `iq4_nl` runtime format reduces MTP VRAM from **929 MiB to 543 MiB** (+386 MiB freed for VRAM expert slots at 1M context):
 
-<p align="center">
-  <img src="docs/media/terminal-monitor.png" width="900" alt="Strata terminal app showing model activity, speed, memory and recent requests">
-  <br><sub>Watch your model and hardware while it runs.</sub>
-</p>
+```powershell
+hf download unsloth/Qwen4-35B-A3B-GGUF MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --local-dir .\mtp-download
+python .\terminal\tools\qwen4_mtp_rt.py `
+  --gguf .\mtp-download\MTP\mtp-Qwen4-35B-A3B-Q8_0.gguf `
+  --out  .\mtp-rt-dec7-iq4nl `
+  --experts iq4_nl
+```
 
-<a id="build-from-source"></a>
+### 3. Launch 1M Context (K8V4 + NVMe Tier + MTP)
 
-[Build from source](docs/SOURCE_INSTALL.md) · [Docker](docs/DOCKER.md) · [Full install guide](docs/INSTALL.md)
+```powershell
+.\scripts\mflashkv\run_1m_k8v4.ps1 `
+  -Pack    "path\to\strata-pack-dir" `
+  -Native  "path\to\trunk40.gguf" `
+  -Ple     "path\to\model-00002-of-00002.gguf" `
+  -Profile "path\to\expert-profile-40x256.bin" `
+  -Mtp     ".\mtp-rt-dec7-iq4nl" `
+  -KvCacheMb 1536
+```
 
-<a id="what-you-need"></a>
+> **Tip**: Always keep `-Prefill 512` (the script default) on 8 GB GPUs at 1M context; `--prefill auto` selects larger chunks that can spill into WDDM shared memory.
 
-## Hardware
+### 4. Reproduce Benchmarks & Bit-Exact Parity Yourself
 
-| Supported hardware | Guide |
-| --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 series** | [NVIDIA setup](docs/INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900, RX 9060 / 9070, AI PRO R9700** | [AMD setup](docs/AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · experimental** | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Intel setup](docs/INTEL_ARC.md) |
-| **Apple Silicon · M1 or newer** | [Mac setup](docs/MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Strix Halo setup](docs/STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
+```powershell
+# 1M-context curve benchmark (64 -> 65K -> 131K -> 256K):
+python .\scripts\mflashkv\bench_1m_curve.py `
+  --exe .\build-cuda\strata.exe `
+  --pack "path\to\strata-pack-dir" `
+  --native "path\to\trunk40.gguf" `
+  --ple "path\to\model-00002-of-00002.gguf" `
+  --profile "path\to\expert-profile-40x256.bin" `
+  --mtp ".\mtp-rt-dec7-iq4nl" `
+  --kv k8v4 --l2-mb 1536 --depths 64 65536 131072 262144
 
-<a id="using-it"></a>
+# Bit-exact RAM vs SSD parity + FNV-1a NVMe CRC test:
+python .\scripts\mflashkv\test_parity.py `
+  --exe .\build-cuda\strata.exe `
+  --pack "path\to\strata-pack-dir" `
+  --native "path\to\trunk40.gguf" `
+  --ple "path\to\model-00002-of-00002.gguf" `
+  --profile "path\to\expert-profile-40x256.bin" `
+  --modes k8v4 q4_0 --l2-mb 32 --verify-crc
+```
 
-## Tools
+---
 
-**Claude Code · Codex CLI · OpenCode · oh-my-pi · pi.dev · Hermes Agent · OpenClaw**, and more through the OpenAI- and Anthropic-compatible APIs.
+## New CLI Flags
 
-Run **`strata connect`** to see setup instructions for your tool. [Connection guide](docs/TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
+| Flag | Default | Description |
+|---|---:|---|
+| `--kv-tier ram\|ssd` | `ram` | KV backing store when `--kv-resident` is active. `ssd` uses pinned RAM L2 LRU + DirectFile NVMe L3. |
+| `--kv-cache-mb N` | `512` | Pinned RAM L2 pool size in MiB (recommended `1024–2048` on 32 GB RAM hosts for 1M context). |
+| `--kv-ssd-path PATH` | OS temp file | NVMe backing file path (preallocated dynamically to active QSA layers × context). |
 
-<a id="guides"></a>
-<a id="how-fast-is-it"></a>
-<a id="how-does-it-work"></a>
-<a id="something-went-wrong"></a>
+Environment variable:
+- `STRATA_KV_SSD_VERIFY=1`: enables FNV-1a checksum verification on every NVMe write/read/RMW round-trip.
 
-## Help
+---
 
-[All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
-[Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [How it works](docs/HOW_IT_WORKS.md) · [Contribute](.github/CONTRIBUTING.md)
+## Known Limitations & Roadmap
 
-## Sponsors of Strata
+This is an active experimental project; please keep the following in mind:
+1. **Benchmark workload**: The current 64–256K curve uses a deterministic synthetic token stream; real-document **Needle-in-a-Haystack (NIAH)** benchmarks on codebases/books are next on the list.
+2. **Deep prefill (512K–1M)**: Prefill currently re-stages full KV history per chunk (`kv_stage_from_host`), which is fast up to ~256K (`448–637 tok/s`) but grows quadratically past L2 capacity. Double-buffered or sparse prefill staging is planned.
+3. **Platform testing**: Windows 11 + CUDA 13.5 (`sm_120`) is thoroughly verified. POSIX `DirectFile::open_rw`/`submit_write` is implemented for Linux but awaits native Linux hardware testing.
+4. **First-run NTFS VDL warm-up**: On Windows NTFS, the very first write pass to a newly created 8 GiB `.kv` file triggers NTFS Valid-Data-Length zero-fill once; subsequent runs on the same file run at full NVMe speed.
+5. **Next performance targets**: FP16/BF16 `idx_pooled` (+640 MiB VRAM reclamation on 8 GB GPUs) and wiring split async `submit_prefetch`/`finish_prefetch` behind Strata's 3-layer GDN compute window.
 
-<!-- Sponsor logos: one centred row with room for five, each 130 px wide. Add the next sponsor after Olares, with &nbsp;&nbsp;&nbsp;&nbsp; between two logos. -->
-<p align="center">
-  <a href="https://heylinger.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/linger-logo-white.svg"><img src="docs/media/sponsors/linger-logo-color.svg" alt="Linger" title="Linger" width="130" align="middle"></picture></a>
-  &nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://www.olares.com/one"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/olares-logo-white.svg"><img src="docs/media/sponsors/olares-logo-color.svg" alt="Olares" title="Olares" width="130" align="middle"></picture></a>
-</p>
+---
 
-## Support Strata
+## Credits & License
 
-**Help keep local AI open to everyone.** A GitHub sponsorship or a coffee helps fund development and testing on more hardware.
-
-<a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors: sponsor Strata" height="48"></a>
-<a href="https://buymeacoffee.com/strataengine"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee: support Strata" height="48"></a>
-
-### Loyal supporters
-
-Thank you to everyone who supports Strata.
-
-<!-- supporters:start (generated from the public GitHub sponsors: one row per level, the biggest supporters first and largest; private sponsors are not listed) -->
-<a href="https://github.com/codeconduit-official"><img src="https://images.weserv.nl/?url=github.com/codeconduit-official.png&w=240&h=240&fit=cover&mask=circle&output=png" width="120" height="120" alt="codeconduit-official" title="codeconduit-official"></a>
-
-<a href="https://github.com/kod88vn"><img src="https://images.weserv.nl/?url=github.com/kod88vn.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kod88vn" title="kod88vn"></a>
-<a href="https://github.com/router0mail"><img src="https://images.weserv.nl/?url=github.com/router0mail.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="router0mail" title="router0mail"></a>
-<a href="https://github.com/kingdonb"><img src="https://images.weserv.nl/?url=github.com/kingdonb.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kingdonb" title="kingdonb"></a>
-<a href="https://github.com/Daisame"><img src="https://images.weserv.nl/?url=github.com/Daisame.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="Daisame" title="Daisame"></a>
-<a href="https://github.com/monta42"><img src="https://images.weserv.nl/?url=github.com/monta42.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="monta42" title="monta42"></a>
-<a href="https://github.com/sudocarlos"><img src="https://images.weserv.nl/?url=github.com/sudocarlos.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="sudocarlos" title="sudocarlos"></a>
-
-<a href="https://github.com/ryan4yin"><img src="https://images.weserv.nl/?url=github.com/ryan4yin.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ryan4yin" title="ryan4yin"></a>
-<a href="https://github.com/themactep"><img src="https://images.weserv.nl/?url=github.com/themactep.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="themactep" title="themactep"></a>
-<a href="https://github.com/macintog"><img src="https://images.weserv.nl/?url=github.com/macintog.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="macintog" title="macintog"></a>
-<a href="https://github.com/vizv"><img src="https://images.weserv.nl/?url=github.com/vizv.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="vizv" title="vizv"></a>
-<a href="https://github.com/seoulworker"><img src="https://images.weserv.nl/?url=github.com/seoulworker.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="seoulworker" title="seoulworker"></a>
-<a href="https://github.com/jaceknoga"><img src="https://images.weserv.nl/?url=github.com/jaceknoga.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jaceknoga" title="jaceknoga"></a>
-<a href="https://github.com/dacendale"><img src="https://images.weserv.nl/?url=github.com/dacendale.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="dacendale" title="dacendale"></a>
-<a href="https://github.com/rbravo7054"><img src="https://images.weserv.nl/?url=github.com/rbravo7054.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="rbravo7054" title="rbravo7054"></a>
-<a href="https://github.com/jackyini"><img src="https://images.weserv.nl/?url=github.com/jackyini.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jackyini" title="jackyini"></a>
-<a href="https://github.com/moruku36"><img src="https://images.weserv.nl/?url=github.com/moruku36.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="moruku36" title="moruku36"></a>
-<a href="https://github.com/hrkgk"><img src="https://images.weserv.nl/?url=github.com/hrkgk.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="hrkgk" title="hrkgk"></a>
-<a href="https://github.com/chaitanyaprem"><img src="https://images.weserv.nl/?url=github.com/chaitanyaprem.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="chaitanyaprem" title="chaitanyaprem"></a>
-<a href="https://github.com/kazoob"><img src="https://images.weserv.nl/?url=github.com/kazoob.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="kazoob" title="kazoob"></a>
-<a href="https://github.com/ProPatte"><img src="https://images.weserv.nl/?url=github.com/ProPatte.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ProPatte" title="ProPatte"></a>
-<!-- supporters:end -->
-
-All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
-
-[MIT license](LICENSE) · [Credits and model licenses](docs/HOW_IT_WORKS.md#credits) · [Privacy](docs/SAFETY.md)
-
-<a id="option-c-let-your-ai-set-it-up"></a>
-
-<sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> · <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
-
-**Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
-
+- Built on top of **[Strata](https://github.com/Niko1221/Strata)** by Niko1221 and the Strata contributors (MIT License).
+- 3-tier superpage NVMe KV paging architecture inspired by MFlashKV.
+- Licensed under the [MIT License](LICENSE).

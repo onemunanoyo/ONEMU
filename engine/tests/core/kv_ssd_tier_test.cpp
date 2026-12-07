@@ -6,6 +6,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <numeric>
@@ -30,7 +31,7 @@ void fill_pattern(std::vector<uint8_t>& buf, int layer, int32_t block_id) {
 
 void test_bit_exact_and_lru(const std::string& dir) {
     std::printf("=== [Suite 1] Bit-Exact Writeback / Cold NVMe Reload / Exact-LRU / Pin / O(1) Reset ===\n");
-    const std::string path = dir + "\\test_correctness.kv";
+    const std::string path = (std::filesystem::path(dir) / "test_correctness.kv").string();
     std::filesystem::remove(path);
 
     KvSsdConfig cfg;
@@ -104,7 +105,7 @@ void test_bit_exact_and_lru(const std::string& dir) {
 
 void test_k8v4_planes_rmw_pinning_reset(const std::string& dir) {
     std::printf("=== [Suite 2] K8V4 AoS Planes / Partial-SP RMW / QD=32 Eviction / Active-Write Pin / reset_layer ===\n");
-    const std::string path = dir + "\\test_k8v4_rmw.kv";
+    const std::string path = (std::filesystem::path(dir) / "test_k8v4_rmw.kv").string();
     std::filesystem::remove(path);
 
     // K8V4 planes per logical block (4 cells): K_q8 (2048 B) + K_scale (64 B) + V_q4 (1152 B) = 3264 B
@@ -229,7 +230,7 @@ void test_k8v4_planes_rmw_pinning_reset(const std::string& dir) {
 }
 
 void bench_1m_qwen4_trace(const std::string& dir, uint32_t pages_per_sp, uint64_t l2_mib) {
-    const std::string path = dir + "\\qwen4_1m_q4.kv";
+    const std::string path = (std::filesystem::path(dir) / "qwen4_1m_q4.kv").string();
     KvSsdConfig cfg;
     cfg.n_layers = 10;                     // Qwen4-35B-A3B: 10 QSA layers
     cfg.max_blocks_per_layer = 262144;     // 1,048,576 tokens / 4 cells
@@ -373,8 +374,12 @@ void bench_1m_qwen4_trace(const std::string& dir, uint32_t pages_per_sp, uint64_
 }  // namespace
 
 int main() {
-    const std::string bench_dir = R"(C:\MflashKV\tmp_kv_bench)";
-    std::filesystem::create_directories(bench_dir);
+    const char* env_dir = std::getenv("STRATA_KV_SSD_TEST_DIR");
+    const std::filesystem::path dir_path = (env_dir != nullptr && env_dir[0] != '\0')
+        ? std::filesystem::path(env_dir)
+        : (std::filesystem::temp_directory_path() / "jimoto_mflashkv_test");
+    std::filesystem::create_directories(dir_path);
+    const std::string bench_dir = dir_path.string();
 
     test_bit_exact_and_lru(bench_dir);
     test_k8v4_planes_rmw_pinning_reset(bench_dir);
