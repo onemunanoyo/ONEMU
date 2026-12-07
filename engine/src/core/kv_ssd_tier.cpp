@@ -59,6 +59,7 @@ inline uint64_t make_io_tag(bool is_write, int layer, int32_t slot_id) {
     return (is_write ? (1ull << 63) : 0ull) | (uint64_t(uint32_t(layer)) << 32) | uint64_t(uint32_t(slot_id));
 }
 inline bool tag_is_write(uint64_t tag) { return (tag >> 63) != 0; }
+inline int tag_layer(uint64_t tag) { return int((tag >> 32) & 0x7FFFFFFFull); }
 inline int32_t tag_slot(uint64_t tag) { return int32_t(tag & 0xFFFFFFFFull); }
 
 struct SlotMeta {
@@ -67,11 +68,17 @@ struct SlotMeta {
     int32_t layer = -1;
     int32_t sp_id = -1;
     uint32_t generation = 0;
-    uint16_t pin_count = 0;       // Persistent pins (Sink / Local / Tail)
+    uint32_t io_epoch = 0;        // Monotonic ownership epoch incremented on each slot assignment
+    uint16_t pin_count = 0;       // Persistent pins (Sink / Local / Active write)
     uint16_t transient_pins = 0;  // In-flight read/prefetch protection
     bool dirty = false;
     bool inflight_read = false;
     bool inflight_write = false;
+    bool read_failed = false;     // Set on failed/short/CRC-failed read
+    bool write_failed = false;    // Set on failed/short write (dirty retained)
+    bool published = false;       // True iff l2_page_table currently maps (layer, sp_id) -> slot
+    std::string last_read_err;
+    std::string last_write_err;
 };
 
 }  // namespace
@@ -106,7 +113,9 @@ struct KvSsdTier::Impl {
 
     struct PendingSlot {
         int32_t sid = -1;
+        uint32_t epoch = 0;
         bool from_ssd = false;
+        bool newly_allocated = false;
     };
     // Pending async prefetch slots per layer (for split submit_prefetch / finish_prefetch)
     std::vector<std::vector<PendingSlot>> pending_layer_slots;
@@ -114,6 +123,34 @@ struct KvSsdTier::Impl {
     std::vector<int32_t> active_write_slots;
     int inflight_reads = 0;
     int inflight_writes = 0;
+    bool quarantined = false;
+    std::string quarantine_reason;
+
+    bool verify_crc_enabled() const {
+        static const bool env_on = std::getenv("STRATA_KV_SSD_VERIFY") != nullptr;
+        return cfg.verify_crc || env_on;
+    }
+
+    bool check_not_quarantined(std::string& err) const {
+        if (!quarantined) return true;
+        err = "KvSsdTier: tier is quarantined (" + quarantine_reason + ")";
+        return false;
+    }
+
+    void quarantine(const std::string& reason) {
+        if (!quarantined) {
+            quarantined = true;
+            quarantine_reason = reason;
+        }
+        for (int l = 0; l < cfg.n_layers && size_t(l) < l2_tables.size(); ++l) {
+            if (l2_tables[size_t(l)] != nullptr) {
+                std::fill_n(l2_tables[size_t(l)], cfg.max_blocks_per_layer, -1);
+            }
+        }
+        for (int32_t sid = 0; sid < n_l2_slots && size_t(sid) < slots.size(); ++sid) {
+            slots[sid].published = false;
+        }
+    }
 
     // Reusable scratch vectors (zero hot-path allocations)
     std::vector<int32_t> scratch_sp;
@@ -186,49 +223,175 @@ struct KvSsdTier::Impl {
         }
     }
 
+    void invalidate_slot_mapping(int32_t sid) {
+        if (sid < 0 || sid >= n_l2_slots) return;
+        SlotMeta& m = slots[sid];
+        if (m.layer >= 0 && m.sp_id >= 0) {
+            if (m.published) {
+                set_page_table_sp(m.layer, m.sp_id, -1);
+                m.published = false;
+            }
+            const uint64_t key = make_sp_key(m.layer, m.sp_id);
+            auto it = sp_map.find(key);
+            if (it != sp_map.end() && it->second == sid) {
+                sp_map.erase(it);
+            }
+        }
+        if (!m.inflight_read && !m.inflight_write) {
+            m.layer = -1;
+            m.sp_id = -1;
+            m.dirty = false;
+        }
+    }
+
+    bool submit_read_io(int layer, int32_t sp_id, int32_t sid, std::string& err) {
+        if (cfg.fault_on_submit != nullptr && cfg.fault_on_submit(cfg.fault_ctx, false, layer, sp_id)) {
+            err = "KvSsdTier: injected read submit failure";
+            return false;
+        }
+        const uint64_t off = sp_file_offset(layer, sp_id);
+        return file.submit(off, slot_data(sid), sp_disk_bytes, make_io_tag(false, layer, sid), err);
+    }
+
+    bool submit_write_io(int layer, int32_t sp_id, int32_t sid, const void* buf, std::string& err) {
+        if (cfg.fault_on_submit != nullptr && cfg.fault_on_submit(cfg.fault_ctx, true, layer, sp_id)) {
+            err = "KvSsdTier: injected write submit failure";
+            return false;
+        }
+        const uint64_t off = sp_file_offset(layer, sp_id);
+        return file.submit_write(off, buf, sp_disk_bytes, make_io_tag(true, layer, sid), err);
+    }
+
     // Drain any already-completed I/O packets without blocking (or wait if wait_one=true).
+    // Accounts for EVERY dequeued completion exactly once even when one or more entries fail or return short I/O.
     bool poll_completions(bool wait_one, std::string& err) {
         Completion comps[64];
         int n = 0;
-        {
+        if (wait_one && cfg.fault_on_wait_empty != nullptr && cfg.fault_on_wait_empty(cfg.fault_ctx)) {
+            n = 0;
+        } else {
             IoWaitGuard wg(wait_one);
             n = file.wait(comps, 64, wait_one ? -1 : 0);
         }
+        if (wait_one && n == 0 && (inflight_reads > 0 || inflight_writes > 0)) {
+            err = "KvSsdTier: DirectFile wait returned 0 completions with I/O still in flight";
+            quarantine(err);
+            return false;
+        }
+        bool all_ok = true;
+        std::string first_err;
         for (int i = 0; i < n; ++i) {
             if (comps[i].tag == DirectFile::WAKE_TAG) continue;
-            if (!comps[i].ok) {
-                err = "KvSsdTier: DirectFile I/O completion failed";
-                return false;
-            }
+            const bool is_write = tag_is_write(comps[i].tag);
+            const int layer = tag_layer(comps[i].tag);
             const int32_t sid = tag_slot(comps[i].tag);
-            if (tag_is_write(comps[i].tag)) {
+            uint32_t bytes = comps[i].bytes;
+            bool ok = comps[i].ok;
+            if (cfg.fault_on_completion != nullptr) {
+                cfg.fault_on_completion(cfg.fault_ctx, is_write, layer, sid, &bytes, &ok);
+            }
+            const bool short_io = ok && (bytes != sp_disk_bytes);
+            const bool op_ok = ok && !short_io;
+            std::string entry_err;
+            if (!op_ok) {
+                if (short_io) {
+                    entry_err = std::string("KvSsdTier: short ") + (is_write ? "write" : "read") +
+                                " completion (" + std::to_string(bytes) + " != " + std::to_string(sp_disk_bytes) + " bytes)";
+                } else {
+                    entry_err = std::string("KvSsdTier: DirectFile ") + (is_write ? "write" : "read") + " completion failed";
+                }
+                if (all_ok) {
+                    all_ok = false;
+                    first_err = entry_err;
+                }
+            }
+            if (is_write) {
                 if (sid >= 0 && sid < n_l2_slots) {
-                    slots[sid].inflight_write = false;
-                    slots[sid].dirty = false;
+                    SlotMeta& m = slots[sid];
+                    m.inflight_write = false;
+                    if (op_ok) {
+                        m.dirty = false;
+                        m.write_failed = false;
+                        m.last_write_err.clear();
+                    } else {
+                        // Retain dirty=true so failed/short writeback never drops unsaved data.
+                        m.dirty = true;
+                        m.write_failed = true;
+                        m.last_write_err = entry_err;
+                    }
                 }
                 if (inflight_writes > 0) --inflight_writes;
             } else {
                 if (sid >= 0 && sid < n_l2_slots) {
-                    slots[sid].inflight_read = false;
+                    SlotMeta& m = slots[sid];
+                    m.inflight_read = false;
+                    if (op_ok) {
+                        m.read_failed = false;
+                        m.last_read_err.clear();
+                    } else {
+                        m.read_failed = true;
+                        m.last_read_err = entry_err;
+                        invalidate_slot_mapping(sid);
+                    }
                 }
                 if (inflight_reads > 0) --inflight_reads;
             }
         }
+        if (!all_ok) {
+            err = first_err;
+            return false;
+        }
         return true;
     }
 
-    bool wait_slot_io(int32_t sid, std::string& err) {
-        while (slots[sid].inflight_read || slots[sid].inflight_write) {
-            if (!poll_completions(true, err)) return false;
+    bool wait_slot_read(int32_t sid, std::string& err) {
+        while (slots[sid].inflight_read) {
+            std::string perr;
+            (void) poll_completions(true, perr);
+            if (quarantined) {
+                err = quarantine_reason;
+                return false;
+            }
+        }
+        if (slots[sid].read_failed) {
+            err = slots[sid].last_read_err.empty()
+                ? "KvSsdTier: superpage read failed or returned short I/O"
+                : slots[sid].last_read_err;
+            return false;
+        }
+        return true;
+    }
+
+    bool wait_slot_write(int32_t sid, std::string& err) {
+        while (slots[sid].inflight_write) {
+            std::string perr;
+            (void) poll_completions(true, perr);
+            if (quarantined) {
+                err = quarantine_reason;
+                return false;
+            }
+        }
+        if (slots[sid].write_failed) {
+            err = slots[sid].last_write_err.empty()
+                ? "KvSsdTier: superpage writeback failed or returned short I/O"
+                : slots[sid].last_write_err;
+            return false;
         }
         return true;
     }
 
     bool drain_all_io(std::string& err) {
+        bool ok = true;
+        std::string first_err;
         while (inflight_reads > 0 || inflight_writes > 0) {
-            if (!poll_completions(true, err)) return false;
+            std::string perr;
+            if (!poll_completions(true, perr)) {
+                if (ok) { ok = false; first_err = perr; }
+                if (quarantined) break;
+            }
         }
-        return true;
+        if (!ok) err = first_err;
+        return ok;
     }
 
     // Evict coldest unpinned slot (batched parallel QD=32 writeback when cold tail is dirty).
@@ -236,7 +399,10 @@ struct KvSsdTier::Impl {
     int32_t acquire_slot(std::string& err, void (*before_evict)(void*) = nullptr, void* before_evict_ctx = nullptr,
                          bool* evict_synced = nullptr) {
         if (inflight_writes > 0 || inflight_reads > 0) {
-            if (!poll_completions(false, err)) return -1;
+            std::string ignored_err;
+            // Opportunistically reap finished completions; slot-specific errors are checked on the waited slot.
+            (void) poll_completions(false, ignored_err);
+            if (quarantined) { check_not_quarantined(err); return -1; }
         }
         for (;;) {
             int32_t cur = lru_tail;
@@ -253,6 +419,9 @@ struct KvSsdTier::Impl {
                     m.pin_count = 0;
                     m.transient_pins = 0;
                     m.dirty = false;
+                    m.read_failed = false;
+                    m.write_failed = false;
+                    m.published = false;
                     return cur;
                 }
                 if (m.pin_count == 0 && m.transient_pins == 0) {
@@ -263,7 +432,7 @@ struct KvSsdTier::Impl {
                     // Evict this cold super-page: batch-submit up to 32 cold dirty super-pages in parallel
                     // so subsequent evictions find clean slots without stalling at QD=1.
                     if (m.dirty) {
-                        static const bool verify_crc = std::getenv("STRATA_KV_SSD_VERIFY") != nullptr;
+                        const bool verify_crc = verify_crc_enabled();
                         constexpr int kWriteBatch = 32;
                         int submitted = 0;
                         int32_t scan = cur;
@@ -275,11 +444,11 @@ struct KvSsdTier::Impl {
                                 if (verify_crc) {
                                     dbg_crc[make_sp_key(sm.layer, sm.sp_id)] = hash_bytes(slot_data(scan), sp_disk_bytes);
                                 }
-                                const uint64_t off = sp_file_offset(sm.layer, sm.sp_id);
                                 sm.inflight_write = true;
+                                sm.write_failed = false;
+                                sm.last_write_err.clear();
                                 ++inflight_writes;
-                                if (!file.submit_write(off, slot_data(scan), sp_disk_bytes,
-                                                       make_io_tag(true, sm.layer, scan), err)) {
+                                if (!submit_write_io(sm.layer, sm.sp_id, scan, slot_data(scan), err)) {
                                     sm.inflight_write = false;
                                     --inflight_writes;
                                     if (scan == cur) return -1;
@@ -290,13 +459,21 @@ struct KvSsdTier::Impl {
                             }
                             scan = sm.next;
                         }
-                        if (!wait_slot_io(cur, err)) return -1;
+                        if (!wait_slot_write(cur, err) || m.write_failed || m.dirty) {
+                            // Never evict or discard a slot whose writeback failed or returned short I/O.
+                            return -1;
+                        }
                     }
-                    set_page_table_sp(m.layer, m.sp_id, -1);
+                    if (m.published) {
+                        set_page_table_sp(m.layer, m.sp_id, -1);
+                        m.published = false;
+                    }
                     sp_map.erase(make_sp_key(m.layer, m.sp_id));
                     m.layer = -1;
                     m.sp_id = -1;
                     m.dirty = false;
+                    m.read_failed = false;
+                    m.write_failed = false;
                     ++st.evictions;
                     return cur;
                 }
@@ -325,18 +502,18 @@ struct KvSsdTier::Impl {
     bool load_sp_sync(int layer, int32_t sp_id, int32_t sid, std::string& err) {
         SlotMeta& m = slots[sid];
         m.inflight_read = true;
+        m.read_failed = false;
+        m.last_read_err.clear();
         ++inflight_reads;
-        const uint64_t off = sp_file_offset(layer, sp_id);
-        if (!file.submit(off, slot_data(sid), sp_disk_bytes, make_io_tag(false, layer, sid), err)) {
+        if (!submit_read_io(layer, sp_id, sid, err)) {
             m.inflight_read = false;
             --inflight_reads;
             return false;
         }
         ++st.ssd_read_sp;
         ++st.rmw_reads;
-        if (!wait_slot_io(sid, err)) return false;
-        static const bool verify_crc = std::getenv("STRATA_KV_SSD_VERIFY") != nullptr;
-        if (verify_crc) {
+        if (!wait_slot_read(sid, err)) return false;
+        if (verify_crc_enabled()) {
             auto it = dbg_crc.find(make_sp_key(layer, sp_id));
             if (it != dbg_crc.end()) {
                 const uint64_t got = hash_bytes(slot_data(sid), sp_disk_bytes);
@@ -344,10 +521,16 @@ struct KvSsdTier::Impl {
                     std::fprintf(stderr, "[CRC-MISMATCH-RMW] layer=%d sp=%d exp=%016llx got=%016llx\n",
                                  layer, sp_id, (unsigned long long) it->second, (unsigned long long) got);
                     std::fflush(stderr);
+                    m.read_failed = true;
+                    err = "KvSsdTier: RMW superpage CRC mismatch";
+                    return false;
                 }
             } else {
                 std::fprintf(stderr, "[CRC-MISSING-RMW] layer=%d sp=%d (never written to SSD!)\n", layer, sp_id);
                 std::fflush(stderr);
+                m.read_failed = true;
+                err = "KvSsdTier: RMW superpage missing CRC record";
+                return false;
             }
         }
         return true;
@@ -359,9 +542,23 @@ struct KvSsdTier::Impl {
     int32_t acquire_for_write(int layer, int32_t sp_id, bool skip_rmw, std::string& err,
                               void (*before_evict)(void*) = nullptr, void* before_evict_ctx = nullptr,
                               bool* evict_synced = nullptr) {
+        if (!check_not_quarantined(err)) return -1;
         int32_t sid = find_resident(layer, sp_id);
         if (sid >= 0) {
-            if (!wait_slot_io(sid, err)) return -1;
+            if (!wait_slot_read(sid, err)) {
+                invalidate_slot_mapping(sid);
+                return -1;
+            }
+            // Wait for any in-flight write DMA on this buffer to finish before mutating it in RAM.
+            while (slots[sid].inflight_write) {
+                std::string perr;
+                (void) poll_completions(true, perr);
+                if (quarantined) { check_not_quarantined(err); return -1; }
+            }
+            if (!slots[sid].published) {
+                set_page_table_sp(layer, sp_id, sid);
+                slots[sid].published = true;
+            }
             lru_promote(sid);
             slots[sid].dirty = true;
             mark_sp_written(layer, sp_id);
@@ -376,9 +573,13 @@ struct KvSsdTier::Impl {
         m.layer = layer;
         m.sp_id = sp_id;
         m.generation = layer_gen[size_t(layer)];
+        ++m.io_epoch;
         m.pin_count = 0;
         m.transient_pins = 0;
         m.dirty = true;
+        m.read_failed = false;
+        m.write_failed = false;
+        m.published = false;
         lru_promote(sid);
 
         if (need_rmw) {
@@ -386,6 +587,7 @@ struct KvSsdTier::Impl {
                 m.layer = -1;
                 m.sp_id = -1;
                 m.dirty = false;
+                m.published = false;
                 return -1;
             }
         } else if (!skip_rmw) {
@@ -394,17 +596,23 @@ struct KvSsdTier::Impl {
 
         sp_map[make_sp_key(layer, sp_id)] = sid;
         set_page_table_sp(layer, sp_id, sid);
+        m.published = true;
+        std::atomic_thread_fence(std::memory_order_release);
         mark_sp_written(layer, sp_id);
         ++st.write_prep_allocs;
         return sid;
     }
 
     void reset_layer_locked(int layer) {
+        if (quarantined) return;
         if (layer < 0 || layer >= cfg.n_layers) return;
-        std::string ignored;
-        drain_all_io(ignored);
+        std::string drain_err;
+        (void) drain_all_io(drain_err);
+        if (inflight_reads > 0 || inflight_writes > 0) {
+            quarantine(drain_err.empty() ? "reset_layer could not drain in-flight I/O" : drain_err);
+            return;
+        }
         pending_layer_slots[size_t(layer)].clear();
-        // Remove all map entries and reset slots owned by this layer
         active_write_slots.erase(
             std::remove_if(active_write_slots.begin(), active_write_slots.end(),
                            [&](int32_t sid) { return sid >= 0 && sid < n_l2_slots && slots[sid].layer == layer; }),
@@ -418,6 +626,9 @@ struct KvSsdTier::Impl {
                 m.pin_count = 0;
                 m.transient_pins = 0;
                 m.dirty = false;
+                m.read_failed = false;
+                m.write_failed = false;
+                m.published = false;
             }
         }
         std::fill_n(l2_tables[size_t(layer)], cfg.max_blocks_per_layer, -1);
@@ -530,6 +741,11 @@ bool KvSsdTier::init(const KvSsdConfig& cfg, std::string& err) {
     impl_->sp_map.reserve(size_t(impl_->n_l2_slots) * 2);
     impl_->pending_layer_slots.assign(size_t(cfg.n_layers), {});
     impl_->active_write_slots.clear();
+    impl_->dbg_crc.clear();
+    impl_->inflight_reads = 0;
+    impl_->inflight_writes = 0;
+    impl_->quarantined = false;
+    impl_->quarantine_reason.clear();
     impl_->st = KvSsdStats{};
     return true;
 }
@@ -539,7 +755,9 @@ void KvSsdTier::shutdown() {
     std::lock_guard<std::mutex> lk(impl_->mu);
     std::string ignored;
     if (impl_->file.is_open()) {
-        impl_->drain_all_io(ignored);
+        if (!impl_->quarantined) {
+            impl_->drain_all_io(ignored);
+        }
         impl_->file.close();
     }
     for (int32_t* pt : impl_->l2_tables) {
@@ -559,8 +777,11 @@ void KvSsdTier::shutdown() {
     impl_->sp_map.clear();
     impl_->pending_layer_slots.clear();
     impl_->active_write_slots.clear();
+    impl_->dbg_crc.clear();
     impl_->inflight_reads = 0;
     impl_->inflight_writes = 0;
+    impl_->quarantined = false;
+    impl_->quarantine_reason.clear();
 }
 
 void*    KvSsdTier::l2_pool_base() const { return impl_->l2_pool; }
@@ -577,6 +798,7 @@ uint64_t KvSsdTier::backing_file_bytes() const { return impl_->backing_bytes; }
 bool KvSsdTier::submit_prefetch(int layer, const int32_t* cand_blocks, int n_cand, std::string& err) {
     if (n_cand <= 0) return true;
     std::lock_guard<std::mutex> lk(impl_->mu);
+    if (!impl_->check_not_quarantined(err)) return false;
     if (layer < 0 || layer >= impl_->cfg.n_layers) { err = "KvSsdTier: invalid layer"; return false; }
     const double t0 = now_us();
 
@@ -592,52 +814,78 @@ bool KvSsdTier::submit_prefetch(int layer, const int32_t* cand_blocks, int n_can
     std::sort(sp_list.begin(), sp_list.end());
     sp_list.erase(std::unique(sp_list.begin(), sp_list.end()), sp_list.end());
 
-    // 2. Resolve against Global Exact-LRU & queue misses to DirectFile IOCP
+    // 2. Resolve against Global Exact-LRU & queue misses to DirectFile IOCP.
+    //    Page-table entries for misses are NOT published until finish_prefetch verifies complete I/O.
+    //    Any mid-batch failure transactionally rolls back transient pins and newly-allocated entries.
     auto& pend = impl_->pending_layer_slots[size_t(layer)];
+    const size_t pend_start = pend.size();
+
+    auto rollback_batch = [&]() {
+        for (size_t i = pend_start; i < pend.size(); ++i) {
+            const Impl::PendingSlot ps = pend[i];
+            const int32_t sid = ps.sid;
+            if (sid < 0 || sid >= impl_->n_l2_slots) continue;
+            SlotMeta& m = impl_->slots[sid];
+            if (m.inflight_read) {
+                std::string drain_err;
+                (void) impl_->wait_slot_read(sid, drain_err);
+            }
+            if (m.transient_pins > 0) --m.transient_pins;
+            // Invalidate unpublished slots that were newly allocated by this failed batch (and not pinned by anyone else).
+            if (ps.newly_allocated && m.io_epoch == ps.epoch && !m.published &&
+                m.pin_count == 0 && m.transient_pins == 0 && !m.inflight_read && !m.inflight_write) {
+                impl_->invalidate_slot_mapping(sid);
+            }
+        }
+        pend.resize(pend_start);
+    };
+
     for (int32_t sp_id : sp_list) {
         const int32_t hit_sid = impl_->find_resident(layer, sp_id);
         if (hit_sid >= 0) {
+            SlotMeta& hm = impl_->slots[hit_sid];
             impl_->lru_promote(hit_sid);
             ++impl_->st.l2_hits;
             ++impl_->st.layer_hits[layer];
             // Pin hit slots transiently too so later misses in this same batch cannot evict them
-            ++impl_->slots[hit_sid].transient_pins;
-            pend.push_back(Impl::PendingSlot{hit_sid, false});
+            ++hm.transient_pins;
+            pend.push_back(Impl::PendingSlot{hit_sid, hm.io_epoch, false, false});
             continue;
         }
-        // Miss: acquire Cold slot, mark resident in map + pin transiently, issue async NVMe read
+        // Miss: acquire Cold slot, reserve in sp_map (WITHOUT publishing page table yet), issue async NVMe read
         const int32_t sid = impl_->acquire_slot(err);
-        if (sid < 0) return false;
+        if (sid < 0) {
+            rollback_batch();
+            return false;
+        }
 
         SlotMeta& m = impl_->slots[sid];
         m.layer = layer;
         m.sp_id = sp_id;
         m.generation = impl_->layer_gen[size_t(layer)];
+        ++m.io_epoch;
         m.pin_count = 0;
-        m.transient_pins = 0;
+        m.transient_pins = 1;
         m.dirty = false;
         m.inflight_read = true;
-        ++m.transient_pins;
+        m.read_failed = false;
+        m.write_failed = false;
+        m.published = false;
         impl_->lru_promote(sid);
         impl_->sp_map[make_sp_key(layer, sp_id)] = sid;
-        impl_->set_page_table_sp(layer, sp_id, sid);
 
-        const uint64_t off = impl_->sp_file_offset(layer, sp_id);
-        if (!impl_->file.submit(off, impl_->slot_data(sid), impl_->sp_disk_bytes,
-                                make_io_tag(false, layer, sid), err)) {
+        if (!impl_->submit_read_io(layer, sp_id, sid, err)) {
             m.inflight_read = false;
-            --m.transient_pins;
-            impl_->set_page_table_sp(layer, sp_id, -1);
-            impl_->sp_map.erase(make_sp_key(layer, sp_id));
-            m.layer = -1;
-            m.sp_id = -1;
+            m.transient_pins = 0;
+            impl_->invalidate_slot_mapping(sid);
+            rollback_batch();
             return false;
         }
         ++impl_->inflight_reads;
         ++impl_->st.l2_misses;
         ++impl_->st.layer_misses[layer];
         ++impl_->st.ssd_read_sp;
-        pend.push_back(Impl::PendingSlot{sid, true});
+        pend.push_back(Impl::PendingSlot{sid, m.io_epoch, true, true});
     }
 
     ++impl_->st.batches;
@@ -647,16 +895,37 @@ bool KvSsdTier::submit_prefetch(int layer, const int32_t* cand_blocks, int n_can
 
 bool KvSsdTier::finish_prefetch(int layer, std::string& err) {
     std::lock_guard<std::mutex> lk(impl_->mu);
+    if (!impl_->check_not_quarantined(err)) return false;
     if (layer < 0 || layer >= impl_->cfg.n_layers) { err = "KvSsdTier: invalid layer"; return false; }
     auto& pend = impl_->pending_layer_slots[size_t(layer)];
     if (pend.empty()) return true;
     const double t0 = now_us();
-    static const bool verify_crc = std::getenv("STRATA_KV_SSD_VERIFY") != nullptr;
+    const bool verify_crc = impl_->verify_crc_enabled();
+    bool all_ok = true;
+    std::string first_err;
+
     for (const Impl::PendingSlot& ps : pend) {
         const int32_t sid = ps.sid;
-        if (!impl_->wait_slot_io(sid, err)) return false;
-        if (verify_crc && ps.from_ssd) {
-            const SlotMeta& m = impl_->slots[sid];
+        if (sid < 0 || sid >= impl_->n_l2_slots) continue;
+        SlotMeta& m = impl_->slots[sid];
+
+        std::string werr;
+        bool slot_ok = impl_->wait_slot_read(sid, werr);
+        if (!slot_ok && all_ok) {
+            all_ok = false;
+            first_err = werr;
+        }
+
+        // Check ownership epoch and read failure state before verifying/publishing
+        if (slot_ok && (m.read_failed || m.io_epoch != ps.epoch || m.layer != layer)) {
+            slot_ok = false;
+            if (all_ok) {
+                all_ok = false;
+                first_err = "KvSsdTier: superpage read invalidated before completion";
+            }
+        }
+
+        if (slot_ok && verify_crc && ps.from_ssd) {
             auto it = impl_->dbg_crc.find(make_sp_key(m.layer, m.sp_id));
             if (it != impl_->dbg_crc.end()) {
                 const uint64_t got = Impl::hash_bytes(impl_->slot_data(sid), impl_->sp_disk_bytes);
@@ -664,17 +933,45 @@ bool KvSsdTier::finish_prefetch(int layer, std::string& err) {
                     std::fprintf(stderr, "[CRC-MISMATCH-RD] layer=%d sp=%d slot=%d exp=%016llx got=%016llx\n",
                                  m.layer, m.sp_id, sid, (unsigned long long) it->second, (unsigned long long) got);
                     std::fflush(stderr);
+                    slot_ok = false;
+                    m.read_failed = true;
+                    if (all_ok) {
+                        all_ok = false;
+                        first_err = "KvSsdTier: superpage CRC mismatch on read";
+                    }
                 }
             } else {
                 std::fprintf(stderr, "[CRC-MISSING-RD] layer=%d sp=%d slot=%d (never written to SSD!)\n",
                              m.layer, m.sp_id, sid);
                 std::fflush(stderr);
+                slot_ok = false;
+                m.read_failed = true;
+                if (all_ok) {
+                    all_ok = false;
+                    first_err = "KvSsdTier: superpage missing CRC record on read";
+                }
             }
         }
-        if (impl_->slots[sid].transient_pins > 0) --impl_->slots[sid].transient_pins;
+
+        if (slot_ok) {
+            if (!m.published && m.layer == layer && m.sp_id >= 0) {
+                impl_->set_page_table_sp(m.layer, m.sp_id, sid);
+                m.published = true;
+            }
+        } else if (m.io_epoch == ps.epoch) {
+            impl_->invalidate_slot_mapping(sid);
+        }
+
+        // Always release transient_pins for every slot in the batch (never leak on error)
+        if (m.transient_pins > 0) --m.transient_pins;
     }
     pend.clear();
+    std::atomic_thread_fence(std::memory_order_release);
     impl_->st.read_wait_us += (now_us() - t0);
+    if (!all_ok) {
+        err = first_err;
+        return false;
+    }
     return true;
 }
 
@@ -687,6 +984,7 @@ bool KvSsdTier::prepare_write_range(int layer, int32_t b0, int32_t b1, std::stri
                                     void (*before_evict)(void*), void* before_evict_ctx) {
     if (b0 >= b1) return true;
     std::lock_guard<std::mutex> lk(impl_->mu);
+    if (!impl_->check_not_quarantined(err)) return false;
     if (layer < 0 || layer >= impl_->cfg.n_layers) { err = "KvSsdTier: invalid layer"; return false; }
     const int32_t sp0 = std::max<int32_t>(0, b0 >> impl_->sp_shift);
     const int32_t sp1 = std::min<int32_t>(impl_->sp_per_layer - 1, (b1 - 1) >> impl_->sp_shift);
@@ -703,6 +1001,7 @@ bool KvSsdTier::prepare_write_all_layers(int active_layers, int32_t b0, int32_t 
                                          void (*before_evict)(void*), void* before_evict_ctx) {
     if (b0 >= b1 || active_layers <= 0) return true;
     std::lock_guard<std::mutex> lk(impl_->mu);
+    if (!impl_->check_not_quarantined(err)) return false;
     // Release pins from the previous step's active write superpages before acquiring the new ones.
     for (int32_t prev_sid : impl_->active_write_slots) {
         if (prev_sid >= 0 && prev_sid < impl_->n_l2_slots && impl_->slots[prev_sid].pin_count > 0) {
@@ -715,14 +1014,25 @@ bool KvSsdTier::prepare_write_all_layers(int active_layers, int32_t b0, int32_t 
     const int32_t sp0 = std::max<int32_t>(0, b0 >> impl_->sp_shift);
     const int32_t sp1 = std::min<int32_t>(impl_->sp_per_layer - 1, (b1 - 1) >> impl_->sp_shift);
     bool synced = false;
+    std::vector<int32_t> new_pins;
+    new_pins.reserve(size_t(nl) * size_t(std::max<int32_t>(1, sp1 - sp0 + 1)));
     for (int l = 0; l < nl; ++l) {
         for (int32_t sp = sp0; sp <= sp1; ++sp) {
             const int32_t sid = impl_->acquire_for_write(l, sp, /*skip_rmw=*/false, err, before_evict, before_evict_ctx, &synced);
-            if (sid < 0) return false;
+            if (sid < 0) {
+                // Transactionally roll back pins acquired for earlier layers in this call.
+                for (int32_t psid : new_pins) {
+                    if (psid >= 0 && psid < impl_->n_l2_slots && impl_->slots[psid].pin_count > 0) {
+                        --impl_->slots[psid].pin_count;
+                    }
+                }
+                return false;
+            }
             ++impl_->slots[sid].pin_count;
-            impl_->active_write_slots.push_back(sid);
+            new_pins.push_back(sid);
         }
     }
+    impl_->active_write_slots.swap(new_pins);
     return true;
 }
 
@@ -788,9 +1098,11 @@ bool KvSsdTier::write_blocks_planes(int layer, int32_t b0, int32_t count,
 
 bool KvSsdTier::write_superpage_async(int layer, int32_t sp_id, const void* src_aligned, std::string& err) {
     std::lock_guard<std::mutex> lk(impl_->mu);
-    const uint64_t off = impl_->sp_file_offset(layer, sp_id);
-    if (!impl_->file.submit_write(off, src_aligned, impl_->sp_disk_bytes,
-                                  make_io_tag(true, layer, -1), err)) {
+    if (!impl_->check_not_quarantined(err)) return false;
+    if (impl_->verify_crc_enabled()) {
+        impl_->dbg_crc[make_sp_key(layer, sp_id)] = Impl::hash_bytes(static_cast<const uint8_t*>(src_aligned), impl_->sp_disk_bytes);
+    }
+    if (!impl_->submit_write_io(layer, sp_id, -1, src_aligned, err)) {
         return false;
     }
     ++impl_->inflight_writes;
@@ -801,31 +1113,64 @@ bool KvSsdTier::write_superpage_async(int layer, int32_t sp_id, const void* src_
 
 bool KvSsdTier::flush_dirty(std::string& err) {
     std::lock_guard<std::mutex> lk(impl_->mu);
+    if (!impl_->check_not_quarantined(err)) return false;
+    const bool verify_crc = impl_->verify_crc_enabled();
+    bool all_ok = true;
+    std::string first_err;
     for (int32_t sid = 0; sid < impl_->n_l2_slots; ++sid) {
         SlotMeta& m = impl_->slots[sid];
         if (m.layer < 0 || m.generation != impl_->layer_gen[size_t(m.layer)] || !m.dirty || m.inflight_write) continue;
-        if (!impl_->wait_slot_io(sid, err)) return false;
-        const uint64_t off = impl_->sp_file_offset(m.layer, m.sp_id);
+        std::string werr;
+        if (m.inflight_read && !impl_->wait_slot_read(sid, werr)) {
+            if (all_ok) { all_ok = false; first_err = werr; }
+            if (impl_->quarantined) break;
+            continue;
+        }
+        if (verify_crc) {
+            impl_->dbg_crc[make_sp_key(m.layer, m.sp_id)] = Impl::hash_bytes(impl_->slot_data(sid), impl_->sp_disk_bytes);
+        }
         m.inflight_write = true;
+        m.write_failed = false;
+        m.last_write_err.clear();
         ++impl_->inflight_writes;
-        if (!impl_->file.submit_write(off, impl_->slot_data(sid), impl_->sp_disk_bytes,
-                                      make_io_tag(true, m.layer, sid), err)) {
+        std::string serr;
+        if (!impl_->submit_write_io(m.layer, m.sp_id, sid, impl_->slot_data(sid), serr)) {
             m.inflight_write = false;
             --impl_->inflight_writes;
-            return false;
+            if (all_ok) { all_ok = false; first_err = serr; }
+            continue;
         }
         ++impl_->st.ssd_write_sp;
     }
     while (impl_->inflight_writes > 0) {
-        if (!impl_->poll_completions(true, err)) return false;
+        std::string perr;
+        if (!impl_->poll_completions(true, perr)) {
+            if (all_ok) { all_ok = false; first_err = perr; }
+            if (impl_->quarantined) break;
+        }
+    }
+    if (!all_ok) {
+        err = first_err;
+        return false;
     }
     return true;
 }
 
 bool KvSsdTier::drain_writes(std::string& err) {
     std::lock_guard<std::mutex> lk(impl_->mu);
+    if (!impl_->check_not_quarantined(err)) return false;
+    bool all_ok = true;
+    std::string first_err;
     while (impl_->inflight_writes > 0) {
-        if (!impl_->poll_completions(true, err)) return false;
+        std::string perr;
+        if (!impl_->poll_completions(true, perr)) {
+            if (all_ok) { all_ok = false; first_err = perr; }
+            if (impl_->quarantined) break;
+        }
+    }
+    if (!all_ok) {
+        err = first_err;
+        return false;
     }
     return true;
 }
@@ -855,8 +1200,13 @@ void KvSsdTier::reset_layer(int layer) {
 
 void KvSsdTier::reset_session() {
     std::lock_guard<std::mutex> lk(impl_->mu);
-    std::string ignored;
-    impl_->drain_all_io(ignored);
+    if (impl_->quarantined) return;
+    std::string drain_err;
+    (void) impl_->drain_all_io(drain_err);
+    if (impl_->inflight_reads > 0 || impl_->inflight_writes > 0) {
+        impl_->quarantine(drain_err.empty() ? "reset_session could not drain in-flight I/O" : drain_err);
+        return;
+    }
     impl_->sp_map.clear();
     impl_->active_write_slots.clear();
     for (int32_t sid = 0; sid < impl_->n_l2_slots; ++sid) {
@@ -866,6 +1216,9 @@ void KvSsdTier::reset_session() {
         m.pin_count = 0;
         m.transient_pins = 0;
         m.dirty = false;
+        m.read_failed = false;
+        m.write_failed = false;
+        m.published = false;
     }
     for (int l = 0; l < impl_->cfg.n_layers; ++l) {
         std::fill_n(impl_->l2_tables[size_t(l)], impl_->cfg.max_blocks_per_layer, -1);
@@ -887,6 +1240,11 @@ KvSsdStats KvSsdTier::stats() const {
 void KvSsdTier::reset_stats() {
     std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->st = KvSsdStats{};
+}
+
+bool KvSsdTier::is_quarantined() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->quarantined;
 }
 
 bool KvSsdTier::io_waiting() {

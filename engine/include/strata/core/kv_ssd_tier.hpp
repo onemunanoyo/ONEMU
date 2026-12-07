@@ -30,6 +30,13 @@ struct KvSsdConfig {
     // Production passes kv_host_alloc / cudaHostFree; unit tests default to DirectFile::alloc_aligned.
     void* (*alloc_pinned)(size_t bytes) = nullptr;
     void  (*free_pinned)(void* p) = nullptr;
+    // Enable FNV-1a round-trip CRC verification on NVMe writes/reads/RMW (also enabled by STRATA_KV_SSD_VERIFY=1).
+    bool verify_crc = false;
+    // Optional deterministic fault-injection hooks for unit tests (nullptr in production).
+    bool (*fault_on_submit)(void* ctx, bool is_write, int layer, int32_t sp_id) = nullptr;
+    void (*fault_on_completion)(void* ctx, bool is_write, int layer, int32_t slot_id, uint32_t* bytes, bool* ok) = nullptr;
+    bool (*fault_on_wait_empty)(void* ctx) = nullptr;
+    void* fault_ctx = nullptr;
 };
 
 struct KvSsdStats {
@@ -114,6 +121,8 @@ public:
 
     KvSsdStats stats() const;
     void reset_stats();
+    // True if an unrecoverable I/O failure quarantined this tier (subsequent operations fail fast).
+    bool is_quarantined() const;
 
     // True while any thread is inside a blocking DirectFile IOCP wait.
     static bool io_waiting();

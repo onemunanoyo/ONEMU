@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <numeric>
 #include <random>
 #include <string>
@@ -254,6 +255,273 @@ void test_auto_l2_sizing() {
                 (unsigned long long) l2_32g_1m);
 }
 
+void test_issue1_fault_safety_and_short_io(const std::string& dir) {
+    std::printf("=== [Suite 4] Issue #1: Failed/Mixed Batch, Short/Zero-Byte I/O, CRC Rejection & Quarantine ===\n");
+    const std::string path = (std::filesystem::path(dir) / "test_issue1_faults.kv").string();
+    std::filesystem::remove(path);
+
+    struct FaultState {
+        bool fail_first_write = false;
+        bool short_next_write = false;
+        bool short_next_read = false;
+        bool zero_next_read = false;
+        bool empty_wait = false;
+        int comp_seen = 0;
+    } fs;
+
+    KvSsdConfig cfg;
+    cfg.n_layers = 2;
+    cfg.max_blocks_per_layer = 2048;
+    cfg.block_bytes = 2304;
+    cfg.pages_per_superpage = 16;             // 36,864 B
+    cfg.l2_budget_bytes = 32ull * 36864ull;   // 32 slots
+    cfg.ssd_path = path;
+    cfg.verify_crc = true;
+    cfg.fault_ctx = &fs;
+    cfg.fault_on_completion = [](void* ctx, bool is_write, int /*layer*/, int32_t /*slot_id*/, uint32_t* bytes, bool* ok) {
+        auto* s = static_cast<FaultState*>(ctx);
+        ++s->comp_seen;
+        if (is_write && s->fail_first_write) {
+            s->fail_first_write = false;
+            *ok = false;
+            *bytes = 0;
+        } else if (is_write && s->short_next_write) {
+            s->short_next_write = false;
+            *ok = true;
+            *bytes = 4096;
+        } else if (!is_write && s->short_next_read) {
+            s->short_next_read = false;
+            *ok = true;
+            *bytes = 4096;
+        } else if (!is_write && s->zero_next_read) {
+            s->zero_next_read = false;
+            *ok = true;
+            *bytes = 0;
+        }
+    };
+    cfg.fault_on_wait_empty = [](void* ctx) -> bool {
+        return static_cast<FaultState*>(ctx)->empty_wait;
+    };
+
+    KvSsdTier tier;
+    std::string err;
+    assert(tier.init(cfg, err));
+
+    // 1. Mixed completion batch: write 4 dirty SPs, inject failure on 1st write completion -> flush_dirty must fail,
+    //    account for ALL 4 completions (no hang), and retain dirty on the failed SP so retry persists bit-exact data!
+    std::vector<uint8_t> blk(cfg.block_bytes);
+    for (int sp = 0; sp < 4; ++sp) {
+        fill_pattern(blk, 0, sp * 16);
+        assert(tier.write_block(0, sp * 16, blk.data(), err));
+    }
+    fs.fail_first_write = true;
+    fs.comp_seen = 0;
+    assert(!tier.flush_dirty(err));
+    assert(fs.comp_seen == 4); // All 4 completions accounted for even though #1 failed!
+    assert(!tier.is_quarantined());
+
+    // 2. Short write completion (ok=true, bytes=4096 != 36864): must fail and keep dirty retained
+    fs.short_next_write = true;
+    assert(!tier.flush_dirty(err));
+    assert(err.find("short write") != std::string::npos);
+
+    // 3. Clear faults and retry flush_dirty: the previously-failed dirty SP must flush cleanly now
+    assert(tier.flush_dirty(err));
+
+    // Force SP 0..3 out of L2 by writing 32 other SPs on layer 1
+    for (int sp = 0; sp < 32; ++sp) {
+        fill_pattern(blk, 1, sp * 16);
+        assert(tier.write_block(1, sp * 16, blk.data(), err));
+    }
+    assert(tier.l2_page_table(0)[0] == -1);
+
+    // 4. Short read (ok=true, bytes=4096) and zero-byte EOF read (ok=true, bytes=0) must be rejected & stay unmapped
+    const int32_t b0 = 0;
+    fs.short_next_read = true;
+    assert(!tier.ensure_resident(0, &b0, 1, err));
+    assert(err.find("short read") != std::string::npos);
+    assert(tier.l2_page_table(0)[0] == -1);
+
+    fs.zero_next_read = true;
+    assert(!tier.ensure_resident(0, &b0, 1, err));
+    assert(err.find("short read") != std::string::npos);
+    assert(tier.l2_page_table(0)[0] == -1);
+
+    // Normal reload now succeeds and is 100% bit-exact (proving zero leaked pins / stuck inflight state)
+    assert(tier.ensure_resident(0, &b0, 1, err));
+    assert(tier.l2_page_table(0)[0] >= 0);
+    {
+        const int32_t lp = tier.l2_page_table(0)[0];
+        const uint8_t* got = tier.l2_slot_ptr(lp / 16) + size_t(lp % 16) * cfg.block_bytes;
+        fill_pattern(blk, 0, 0);
+        assert(std::memcmp(got, blk.data(), cfg.block_bytes) == 0);
+    }
+
+    // 5. CRC mismatch rejection: evict SP 0, corrupt 1 byte on disk, verify both ensure_resident and RMW write_block reject it!
+    for (int sp = 32; sp < 64; ++sp) {
+        fill_pattern(blk, 1, sp * 16);
+        assert(tier.write_block(1, sp * 16, blk.data(), err));
+    }
+    assert(tier.l2_page_table(0)[0] == -1);
+    {
+        std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+        assert(f.is_open());
+        char byte0 = 0;
+        f.seekg(0);
+        f.read(&byte0, 1);
+        byte0 ^= 0x5A;
+        f.seekp(0);
+        f.write(&byte0, 1);
+        f.flush();
+    }
+    assert(!tier.ensure_resident(0, &b0, 1, err));
+    assert(err.find("CRC") != std::string::npos);
+    assert(tier.l2_page_table(0)[0] == -1); // Corrupted page was NEVER published/consumed!
+
+    // RMW write_block to sibling block 1 of corrupted SP 0 must also reject CRC mismatch
+    fill_pattern(blk, 0, 1);
+    assert(!tier.write_block(0, 1, blk.data(), err));
+    assert(err.find("CRC") != std::string::npos);
+    assert(tier.l2_page_table(0)[1] == -1);
+
+    // 6. Reset after failure recovers cleanly; unrecoverable empty-wait drain quarantines tier!
+    tier.reset_session();
+    assert(!tier.is_quarantined());
+    fill_pattern(blk, 0, 0);
+    assert(tier.write_block(0, 0, blk.data(), err));
+    assert(tier.flush_dirty(err));
+
+    // Trigger unrecoverable drain failure during reset_session: submit async read, then inject empty wait
+    for (int sp = 0; sp < 32; ++sp) {
+        fill_pattern(blk, 1, sp * 16);
+        assert(tier.write_block(1, sp * 16, blk.data(), err));
+    }
+    assert(tier.submit_prefetch(0, &b0, 1, err));
+    fs.empty_wait = true;
+    tier.reset_session();
+    assert(tier.is_quarantined());
+    assert(!tier.ensure_resident(0, &b0, 1, err));
+    assert(err.find("quarantined") != std::string::npos);
+    // Clear fault before shutdown so file closes cleanly
+    fs.empty_wait = false;
+    tier.shutdown();
+    std::filesystem::remove(path);
+    std::printf("PASS: Suite 4 (failed/mixed batch, short/zero I/O, CRC rejection, reset & quarantine)\n\n");
+}
+
+void test_issue2_transactional_prefetch_and_ownership(const std::string& dir) {
+    std::printf("=== [Suite 5] Issue #2: Delayed Publish, Transactional Rollback, Overlapping Prefetch & Write-Pin Safety ===\n");
+    const std::string path = (std::filesystem::path(dir) / "test_issue2_tx.kv").string();
+    std::filesystem::remove(path);
+
+    struct FaultState {
+        int fail_submit_on_call = 0;
+        int submit_calls = 0;
+        int fail_read_comp_on_call = 0;
+        int read_comp_calls = 0;
+    } fs;
+
+    KvSsdConfig cfg;
+    cfg.n_layers = 4;
+    cfg.max_blocks_per_layer = 2048;
+    cfg.block_bytes = 2304;
+    cfg.pages_per_superpage = 16;
+    cfg.l2_budget_bytes = 32ull * 36864ull; // Exactly 32 slots
+    cfg.ssd_path = path;
+    cfg.fault_ctx = &fs;
+    cfg.fault_on_submit = [](void* ctx, bool is_write, int /*layer*/, int32_t /*sp_id*/) -> bool {
+        auto* s = static_cast<FaultState*>(ctx);
+        if (!is_write && s->fail_submit_on_call > 0) {
+            ++s->submit_calls;
+            if (s->submit_calls == s->fail_submit_on_call) return true;
+        }
+        return false;
+    };
+    cfg.fault_on_completion = [](void* ctx, bool is_write, int /*layer*/, int32_t /*slot_id*/, uint32_t* bytes, bool* ok) {
+        auto* s = static_cast<FaultState*>(ctx);
+        if (!is_write && s->fail_read_comp_on_call > 0) {
+            ++s->read_comp_calls;
+            if (s->read_comp_calls == s->fail_read_comp_on_call) {
+                *ok = false;
+                *bytes = 0;
+            }
+        }
+    };
+
+    KvSsdTier tier;
+    std::string err;
+    assert(tier.init(cfg, err));
+
+    // Seed SP 0..39 on layer 0 (40 SPs > 32 L2 slots -> SP 0..7 evicted to NVMe)
+    std::vector<uint8_t> blk(cfg.block_bytes);
+    for (int sp = 0; sp < 40; ++sp) {
+        fill_pattern(blk, 0, sp * 16);
+        assert(tier.write_block(0, sp * 16, blk.data(), err));
+    }
+    assert(tier.flush_dirty(err));
+    assert(tier.l2_page_table(0)[0] == -1);
+
+    // 1. Delayed page-table publication: submit_prefetch must NOT publish page table until finish_prefetch completes!
+    const int32_t b0 = 0;
+    assert(tier.submit_prefetch(0, &b0, 1, err));
+    assert(tier.l2_page_table(0)[0] == -1); // Not yet published!
+    // Overlapping submit_prefetch for the same in-flight SP 0 must deduplicate without double-read or error
+    const uint64_t reads_before = tier.stats().ssd_read_sp;
+    assert(tier.submit_prefetch(0, &b0, 1, err));
+    assert(tier.stats().ssd_read_sp == reads_before); // Deduplicated onto existing in-flight slot!
+    assert(tier.finish_prefetch(0, err));
+    assert(tier.l2_page_table(0)[0] >= 0);  // Published only after finish_prefetch!
+
+    // 2. Partial submit_prefetch failure (injected submit error on 2nd of 3 cold SPs): must roll back 1st SP's transient_pin!
+    //    Evict SP 0..7 again first
+    for (int sp = 8; sp < 40; ++sp) {
+        fill_pattern(blk, 0, sp * 16);
+        assert(tier.write_block(0, sp * 16, blk.data(), err));
+    }
+    assert(tier.flush_dirty(err));
+    const int32_t cold3[3] = {0, 16, 32};
+    fs.fail_submit_on_call = 2;
+    fs.submit_calls = 0;
+    assert(!tier.submit_prefetch(0, cold3, 3, err));
+    assert(tier.l2_page_table(0)[0] == -1);
+    assert(tier.l2_page_table(0)[16] == -1);
+    fs.fail_submit_on_call = 0;
+
+    // 3. Partial finish_prefetch failure (1 of 3 reads fails): must drain ALL 3 and release ALL transient_pins!
+    fs.fail_read_comp_on_call = 2;
+    fs.read_comp_calls = 0;
+    assert(tier.submit_prefetch(0, cold3, 3, err));
+    assert(!tier.finish_prefetch(0, err));
+    assert(fs.read_comp_calls == 3); // All 3 reads completed & accounted for
+    fs.fail_read_comp_on_call = 0;
+
+    // Verify ZERO leaked transient_pins: we can still pin 31 slots and acquire the 32nd!
+    // Reload SP 8..39 (32 SPs) so all 32 slots are occupied by SP 8..39
+    for (int sp = 8; sp < 40; ++sp) {
+        const int32_t b = sp * 16;
+        assert(tier.ensure_resident(0, &b, 1, err));
+    }
+    // Pin 31 slots (SP 9..39) -> only 1 slot (SP 8) remains free
+    tier.pin_block_range(0, 9 * 16, 40 * 16, true);
+    // 4. Pool exhaustion mid-batch in submit_prefetch (asks for 2 cold SPs when only 1 slot is free):
+    //    must fail AND roll back the 1st SP's transient_pin so a 1-SP ensure_resident still succeeds!
+    const int32_t cold2[2] = {0, 16};
+    assert(!tier.submit_prefetch(0, cold2, 2, err));
+    assert(tier.ensure_resident(0, &b0, 1, err)); // Succeeds ONLY if 0 transient_pins leaked!
+
+    // 5. Transactional prepare_write_all_layers rollback on partial failure:
+    //    Only 1 slot is unpinned; asking for 4 layers fails on layer 1 -> layer 0's pin MUST be rolled back!
+    assert(!tier.prepare_write_all_layers(4, 16, 17, err));
+    // Verify layer 0's pin was rolled back by loading another cold SP (32) into that sole unpinned slot:
+    const int32_t b32 = 32;
+    assert(tier.ensure_resident(0, &b32, 1, err)); // Succeeds ONLY if prepare_write_all_layers rolled back layer 0's pin!
+
+    tier.pin_block_range(0, 9 * 16, 40 * 16, false);
+    tier.shutdown();
+    std::filesystem::remove(path);
+    std::printf("PASS: Suite 5 (delayed publish, overlapping prefetch, submit/finish/write-pin transactional rollbacks)\n\n");
+}
+
 void bench_1m_qwen4_trace(const std::string& dir, uint32_t pages_per_sp, uint64_t l2_mib) {
     const std::string path = (std::filesystem::path(dir) / "qwen4_1m_q4.kv").string();
     KvSsdConfig cfg;
@@ -409,6 +677,8 @@ int main() {
     test_bit_exact_and_lru(bench_dir);
     test_k8v4_planes_rmw_pinning_reset(bench_dir);
     test_auto_l2_sizing();
+    test_issue1_fault_safety_and_short_io(bench_dir);
+    test_issue2_transactional_prefetch_and_ownership(bench_dir);
     bench_1m_qwen4_trace(bench_dir, 16, 512);  // M=16 (36 KiB), 512 MiB L2
     bench_1m_qwen4_trace(bench_dir, 32, 512);  // M=32 (72 KiB), 512 MiB L2
     bench_1m_qwen4_trace(bench_dir, 16, 1024); // M=16 (36 KiB), 1024 MiB L2
