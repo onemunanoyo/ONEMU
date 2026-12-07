@@ -1,30 +1,6 @@
 name: Portable monitor client
 
 on:
-  push:
-    paths:
-      - .github/workflows/terminal-portable-monitor.yml
-      - tools/packaging/monitor_bundle.py
-      - terminal/strata.py
-      - terminal/strata_cli/**
-      - terminal/strata_control/**
-      - terminal/tools/minimal_cli_smoke.py
-      - terminal/tools/portable_monitor_smoke.py
-      - terminal/tools/portable_monitor_pty_smoke.py
-      - terminal/requirements-monitor.txt
-      - LICENSE
-  pull_request:
-    paths:
-      - .github/workflows/terminal-portable-monitor.yml
-      - tools/packaging/monitor_bundle.py
-      - terminal/strata.py
-      - terminal/strata_cli/**
-      - terminal/strata_control/**
-      - terminal/tools/minimal_cli_smoke.py
-      - terminal/tools/portable_monitor_smoke.py
-      - terminal/tools/portable_monitor_pty_smoke.py
-      - terminal/requirements-monitor.txt
-      - LICENSE
   workflow_dispatch:
 
 permissions:

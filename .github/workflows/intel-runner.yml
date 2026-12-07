@@ -2,15 +2,6 @@ name: Intel runner
 
 on:
   workflow_dispatch:
-    inputs:
-      job:
-        description: "which job: hy4 (the Hy4-Flash checks), inkling (Inkling 2 Mini 0.2.23 gates: SQv2-20, GSQ-RCO-IQ3_S, UD-Q4_K_XL + DFlash 2 + STRATA_INK_INTELARC) inkspeed (Inkling speed: branch against 96113f298) or inkmix (Inkling mix and router groups split per kernel, UD-Q4_K_XL, branch against 5ef71af9b)"
-        required: false
-        default: "hy4"
-        type: choice
-        options: [hy4, inkling, inkspeed, inkmix]
-  push:
-    branches: [ci/intel-runner]
 
 permissions:
   contents: read

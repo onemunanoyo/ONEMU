@@ -9,8 +9,7 @@ name: Reopen
 # title and description through the REST API. Only the author of the item or a maintainer can trigger it.
 
 on:
-  issue_comment:
-    types: [created]
+  workflow_dispatch:
 
 permissions:
   contents: read

@@ -9,12 +9,6 @@ name: Intake
 # scripts) and reads the title and description from the event payload and the REST API.
 
 on:
-  issues:
-    types: [opened, edited]
-  pull_request_target:
-    types: [opened, edited]
-  schedule:
-    - cron: '17 4 * * *'
   workflow_dispatch:
 
 permissions:

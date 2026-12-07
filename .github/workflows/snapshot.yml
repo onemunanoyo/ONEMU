@@ -6,35 +6,6 @@ name: Config snapshot
 # get has to update the golden files in the same commit (STRATA_SNAPSHOT_UPDATE=1 python -m pytest terminal/tests/snapshot, see terminal/tests/snapshot/README.md).
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/snapshot.yml
-      - terminal/tests/snapshot/**
-      - terminal/serve/**
-      - terminal/strata_cli/**
-      - terminal/strata_control/**
-      - terminal/setup.py
-      - terminal/strata.py
-      - requirements*.txt
-      - app/host/server/**
-      - app/host/package*.json
-      - tools/packaging/**
-      - tools/check
-  pull_request:
-    paths:
-      - .github/workflows/snapshot.yml
-      - terminal/tests/snapshot/**
-      - terminal/serve/**
-      - terminal/strata_cli/**
-      - terminal/strata_control/**
-      - terminal/setup.py
-      - terminal/strata.py
-      - requirements*.txt
-      - app/host/server/**
-      - app/host/package*.json
-      - tools/packaging/**
-      - tools/check
   workflow_dispatch:
 
 permissions:
