@@ -17,6 +17,7 @@ Measured on **Windows 11 x64 / NVIDIA RTX 5060 (8 GB VRAM, `sm_120`) / 32 GB Sys
 | Configuration | `--max-context` | Pinned KV RAM | MoE RAM Arena | VRAM Expert Slots | Depth 64 | Depth 65K | Depth 131K | Depth 262K |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | **Stock Strata (`ram`)** | **262,144 (262K)** | 1.99 GiB | 19.92 GiB (100% RAM) | 512 (1009 MiB) | **89.45 tok/s** | **82.99 tok/s** | **81.38 tok/s** | *(262K cap)* |
+| **MFlashKV (`ssd`, L2=512M)** | **262,144 (262K)** | **0.50 GiB** | **19.92 GiB (100% RAM)** | **543** (1071 MiB) | **90.46 tok/s** | **68.00 tok/s** | **72.05 tok/s** | **23.28 tok/s** *(4.1× overflow)* |
 | **Stock Strata (`ram`)** | **1,048,576 (1M)** | **7.97 GiB** (+1G MTP) | **0 GiB (SSD spill!)** | **0** | **3.11 tok/s** | *(~1 hr prefill)* | *(impractical)* | *(impractical)* |
 | **MFlashKV (`ssd`, L2=512M)** | **1,048,576 (1M)** | **0.50 GiB** | **19.92 GiB (100% RAM)** | **64** (128 MiB) | **83.68 tok/s** | **76.96 tok/s** | **53.94 tok/s** | — |
 | **MFlashKV (`ssd`, L2=1.5G)** | **1,048,576 (1M)** | **1.50 GiB** | **19.92 GiB (100% RAM)** | **62** (124 MiB) | *(~83 tok/s)* | *(~77 tok/s)* | **78.69 tok/s** | **42.85 tok/s** *(NVMe overflow)* |
