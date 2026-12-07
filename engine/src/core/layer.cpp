@@ -869,6 +869,8 @@ void qsa_set_kv_ssd_tier(bool enabled, const std::string& ssd_path, uint64_t l2_
     g_kv_ssd_max_slots = max_slots > 0 ? max_slots : 1;
 }
 bool qsa_kv_ssd_enabled() { return g_kv_ssd_enabled; }
+bool qsa_kv_ssd_io_waiting() { return g_kv_ssd_enabled && KvSsdTier::io_waiting(); }
+void qsa_kv_ssd_wait_io_idle(uint32_t timeout_ms) { if (g_kv_ssd_enabled) KvSsdTier::wait_io_idle(timeout_ms); }
 void qsa_kv_ssd_prepare_write(int64_t pos_first, int64_t n_tokens, int64_t page_size, void* stream) {
     if (!g_kv_ssd_tier || g_kv_ssd_next_layer <= 0 || n_tokens <= 0 || page_size <= 0) return;
     const int32_t b0 = (int32_t) (pos_first / page_size);
@@ -889,14 +891,15 @@ void qsa_kv_ssd_prepare_write_layer(const QsaState& st, int64_t pos_first, int64
                      st.host.l2_layer, b0, b1, err.c_str());
     }
 }
-void qsa_kv_ssd_print_stats(bool reset_after) {
+void qsa_kv_ssd_print_stats(bool reset_after, const char* phase) {
     if (!g_kv_ssd_tier) return;
     const KvSsdStats s = g_kv_ssd_tier->stats();
     const uint64_t tot = s.l2_hits + s.l2_misses;
     const double hr = tot ? (100.0 * double(s.l2_hits) / double(tot)) : 100.0;
     std::fprintf(stderr,
-                 "strata: KvSsdTier: L2 hit=%.2f%% (%llu/%llu) ssd_reads=%llu (rmw=%llu) ssd_writes=%llu "
+                 "strata: KvSsdTier%s%s%s: L2 hit=%.2f%% (%llu/%llu) ssd_reads=%llu (rmw=%llu) ssd_writes=%llu "
                  "evictions=%llu wprep=%llu/%llu submit=%.2f ms wait=%.2f ms\n",
+                 phase ? " [" : "", phase ? phase : "", phase ? "]" : "",
                  hr, (unsigned long long) s.l2_hits, (unsigned long long) tot,
                  (unsigned long long) s.ssd_read_sp, (unsigned long long) s.rmw_reads,
                  (unsigned long long) s.ssd_write_sp, (unsigned long long) s.evictions,
@@ -929,6 +932,11 @@ int64_t qsa_kv_resident_min() {
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
+bool qsa_need_rope_table() {
+    if (std::getenv("STRATA_ROPE_TABLE") != nullptr) return true;
+    return !strata::kernels::native_rope_enabled() || !strata::kernels::native_qsa_indexer_enabled();
+}
+
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
@@ -942,7 +950,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     n += (uint64_t) s.idx_dim * 4;                                             // dead
     n += (uint64_t) p.pooled_rows * s.idx_dim * 4;                             // pooled
     n += 16;                                                                   // block_pos
-    if (with_rope) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;          // cos + sin tables
+    if (with_rope && qsa_need_rope_table()) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;  // cos + sin tables
     n += strata::kernels::qsa_step_bytes() + 16;                               // counts and aligned attention status
     n += (uint64_t) s.n_head * 4;                                              // pos_dev
     return align_up16(n) + 256;
@@ -1043,12 +1051,16 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_pooled_allocation = st.idx_pooled;
     st.idx_pooled_allocation_bytes = (size_t) (c.used - idx_pooled_begin);
     st.idx_block_pos = c.take<int32_t>(1);
+    const bool need_rope = qsa_need_rope_table();
     if (share_rope != nullptr) {
         st.cos_tab = share_rope->cos_tab;
         st.sin_tab = share_rope->sin_tab;
-    } else {
+    } else if (need_rope) {
         st.cos_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
         st.sin_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
+    } else {
+        st.cos_tab = nullptr;
+        st.sin_tab = nullptr;
     }
     st.step = c.take<int32_t>((uint64_t) strata::kernels::kStepCount);
     st.attention_status = c.take<int32_t>(1);
@@ -1152,6 +1164,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.host.l2_miss_cap = (int32_t) p.slots;
         st.host.l2_ctl_host = (int32_t*) kv_host_alloc(64);
         st.host.l2_miss_host = (int32_t*) kv_host_alloc((size_t) p.slots * sizeof(int32_t));
+    } else if (p.mode == 2 && g_kv_ssd_enabled) {
+        // Under --kv-tier ssd, keep MTP's VRAM ring without pinning a ~1 GiB full-context host backup
+        // so that system RAM stays available for FileExpertSource (MoE experts).
+        std::fprintf(stderr, "strata: KvSsdTier: skipping pinned host backup for MTP ring (%lld VRAM slots kept)\n",
+                     (long long) p.slots);
     } else if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
@@ -1192,7 +1209,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // frequencies in float64 and reproducing that on device means double-precision `pow`/`cos` that need not
     // agree with the host's libm.  A table shorter than the sequence would have the rotation read past it.
     // The process's rope scaling (none by default) is INSIDE the table - the rotation kernels cannot tell.
-    if (share_rope == nullptr) {
+    if (share_rope == nullptr && need_rope) {
         std::vector<float> hc((size_t) max_cells * (s.n_rot / 2)), hs((size_t) max_cells * (s.n_rot / 2));
         strata::kernels::build_rope_table((int) s.n_rot, strata::kernels::rope_scaling(), (int) max_cells,
                                           hc.data(), hs.data());
@@ -1201,6 +1218,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.owns_rope = true;
         if (s.n_rot == 64)   // the native and prompt-path rope kernels read it (mrope.hpp, STRATA_ROPE_TABLE=1)
             strata::kernels::rope_table_set(st.cos_tab, st.sin_tab, (int) max_cells, strata::kernels::rope_scaling());
+    } else if (share_rope == nullptr) {
+        st.owns_rope = false;
+        std::fprintf(stderr, "strata: skipped unused float64 RoPE table (reclaimed %.1f MiB VRAM; native RoPE active)\n",
+                     (double) ((uint64_t) max_cells * (s.n_rot / 2) * 4 * 2) / 1048576.0);
     }
     // the page table starts as the IDENTITY, which is the simplest legal mapping and what a caller that does
     // not page at all wants; a streamed state starts with nothing resident, a ring at `block % n_slots`.

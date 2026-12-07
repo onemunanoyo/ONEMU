@@ -497,26 +497,53 @@ void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int 
     const Runs r = runs_of(stage, host, fmt, s);   // src: the host copy, dst: the staging pool (identity layout both)
     if (r.src[0] == nullptr && host.l2_pool != nullptr && (host.l2_write_batch_fn != nullptr || host.l2_write_fn != nullptr)) {
         const int64_t cnt = b1 - b0;
-        std::vector<std::vector<uint8_t>> bufs((size_t) r.n);
-        for (int a = 0; a < r.n; ++a) {
-            bufs[(size_t) a].resize((size_t) (cnt * r.len[a]));
-            if (cudaMemcpyAsync(bufs[(size_t) a].data(), r.dst[a] + b0 * r.len[a], (size_t) (cnt * r.len[a]),
-                                cudaMemcpyDeviceToHost, (cudaStream_t) stream) != cudaSuccess)
-                check("unstage l2");
+        size_t total_bytes = 0;
+        for (int a = 0; a < r.n; ++a) total_bytes += (size_t) (cnt * r.len[a]);
+        // Persistent pinned host staging buffer: full 14.4 GB/s PCIe DMA with zero per-chunk heap allocations.
+        struct PinnedStage {
+            uint8_t* ptr = nullptr;
+            size_t cap = 0;
+            ~PinnedStage() { if (ptr) cudaFreeHost(ptr); }
+            uint8_t* ensure(size_t need) {
+                if (need <= cap) return ptr;
+                if (ptr) { cudaFreeHost(ptr); ptr = nullptr; cap = 0; }
+                const size_t alloc_sz = std::max<size_t>(need, 4u << 20);
+                if (cudaHostAlloc((void**) &ptr, alloc_sz, cudaHostAllocDefault) == cudaSuccess) {
+                    cap = alloc_sz;
+                    return ptr;
+                }
+                (void) cudaGetLastError();
+                return nullptr;
+            }
+        };
+        static PinnedStage g_pinned_stage;
+        uint8_t* pin = g_pinned_stage.ensure(total_bytes);
+        std::vector<uint8_t> fallback;
+        uint8_t* base = pin;
+        if (base == nullptr) {
+            fallback.resize(total_bytes);
+            base = fallback.data();
         }
-        cudaStreamSynchronize((cudaStream_t) stream);
         const uint8_t* ptrs[4] = {};
         int64_t lens64[4] = {};
+        size_t off = 0;
         for (int a = 0; a < r.n; ++a) {
-            ptrs[a] = bufs[(size_t) a].data();
+            const size_t nbytes = (size_t) (cnt * r.len[a]);
+            ptrs[a] = base + off;
             lens64[a] = r.len[a];
+            if (cudaMemcpyAsync(base + off, r.dst[a] + b0 * r.len[a], nbytes,
+                                cudaMemcpyDeviceToHost, (cudaStream_t) stream) != cudaSuccess)
+                check("unstage l2");
+            off += nbytes;
         }
+        cudaStreamSynchronize((cudaStream_t) stream);
         if (host.l2_write_batch_fn != nullptr) {
             host.l2_write_batch_fn(host.l2_ctx, host.l2_layer, (int32_t) b0, (int32_t) cnt, ptrs, lens64, r.n);
         } else {
+            const uint8_t* bptrs[4] = {};
             for (int64_t i = 0; i < cnt; ++i) {
-                for (int a = 0; a < r.n; ++a) ptrs[a] = bufs[(size_t) a].data() + i * r.len[a];
-                host.l2_write_fn(host.l2_ctx, host.l2_layer, (int32_t) (b0 + i), ptrs, lens64, r.n);
+                for (int a = 0; a < r.n; ++a) bptrs[a] = ptrs[a] + i * r.len[a];
+                host.l2_write_fn(host.l2_ctx, host.l2_layer, (int32_t) (b0 + i), bptrs, lens64, r.n);
             }
         }
         return;

@@ -1272,9 +1272,14 @@ void usage() {
 #endif
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
-                 "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
+                 "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 4096) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
+                 "  --kv-tier ram|ssd    KV backing tier when --kv-resident is active (default: ram). 'ssd' replaces\n"
+                 "                       full-context pinned RAM with a fixed pinned RAM L2 LRU pool + DirectFile NVMe L3\n"
+                 "  --kv-cache-mb N      L2 pinned RAM pool size in MiB when --kv-tier ssd (default: 512; recommended\n"
+                 "                       1024-2048 for 1M context on 32 GB RAM hosts)\n"
+                 "  --kv-ssd-path PATH   NVMe backing file path when --kv-tier ssd (default: temp file)\n"
                  "  --kv-grow            the K/V takes VRAM only for the cells the requests reach and the expert\n"
                  "                       cache holds the rest, giving slots back as the context grows (one GPU, with\n"
                  "                       --expert-profile; STRATA_KV_GROW=1/0 also). Default: the whole --max-context\n"
@@ -22374,6 +22379,9 @@ int main(int argc, char** argv) {
             const double read_pass_ms = std::chrono::duration<double, std::milli>(Clock::now() - read_t0).count();
             std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
             std::fflush(stdout);
+            if (strata::core::qsa_kv_ssd_enabled()) {
+                strata::core::qsa_kv_ssd_print_stats(/*reset_after=*/true, "prefill");
+            }
             // the verify windows: the first holds the last prompt token alone (STRATA_ADMIT_MERGE_FIRST: the prompt
             // tokens from merge_at on, the last one's output its first token)
             const int merge_T = merge_at >= 0 && !cancelled ? (int) (n - merge_at) : 0;
@@ -24309,6 +24317,10 @@ int main(int argc, char** argv) {
             if (fol != nullptr && fol_rows > 0)
                 std::fprintf(stderr, "strata follow: %lld rows on the forced text, %lld of their picks were the forced token (%.2f%%)\n",
                              (long long) fol_rows, (long long) fol_same, 100.0 * (double) fol_same / (double) fol_rows);
+            if (strata::core::qsa_kv_ssd_enabled()) {
+                strata::core::qsa_kv_ssd_print_stats(/*reset_after=*/true, "decode");
+                std::fflush(stderr);
+            }
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
             std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
                         "experts_streamed=%lld\n",
@@ -24320,9 +24332,6 @@ int main(int argc, char** argv) {
                         (long long) req_offload, chain_txt, (long long) req_chunk,
                         (long long) (sp.chain_experts_streamed() - streamed0));
             std::fflush(stdout);
-            if (strata::core::qsa_kv_ssd_enabled()) {
-                strata::core::qsa_kv_ssd_print_stats(/*reset_after=*/true);
-            }
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;

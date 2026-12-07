@@ -3,6 +3,9 @@
 #include "strata/platform/direct_file.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -15,6 +18,27 @@ using strata::platform::DirectFile;
 using strata::platform::now_us;
 
 namespace {
+
+std::atomic<int> g_kv_ssd_io_waiters{0};
+std::atomic<int> g_kv_ssd_io_sleepers{0};
+std::mutex g_kv_ssd_io_mu;
+std::condition_variable g_kv_ssd_io_cv;
+
+struct IoWaitGuard {
+    explicit IoWaitGuard(bool active) : active_(active) {
+        if (active_) g_kv_ssd_io_waiters.fetch_add(1, std::memory_order_seq_cst);
+    }
+    ~IoWaitGuard() {
+        if (active_) {
+            const int prev = g_kv_ssd_io_waiters.fetch_sub(1, std::memory_order_seq_cst);
+            if (prev == 1 && g_kv_ssd_io_sleepers.load(std::memory_order_seq_cst) > 0) {
+                std::lock_guard<std::mutex> lk(g_kv_ssd_io_mu);
+                g_kv_ssd_io_cv.notify_all();
+            }
+        }
+    }
+    bool active_;
+};
 
 constexpr int kMaxLayers = 64;
 
@@ -80,8 +104,12 @@ struct KvSsdTier::Impl {
     // O(1) lookup: (layer, sp_id) -> slot_id (only valid when slots[id].generation == layer_gen[layer])
     std::unordered_map<uint64_t, int32_t> sp_map;
 
+    struct PendingSlot {
+        int32_t sid = -1;
+        bool from_ssd = false;
+    };
     // Pending async prefetch slots per layer (for split submit_prefetch / finish_prefetch)
-    std::vector<std::vector<int32_t>> pending_layer_slots;
+    std::vector<std::vector<PendingSlot>> pending_layer_slots;
     // Currently pinned active-write slots from the latest prepare_write_all_layers() call
     std::vector<int32_t> active_write_slots;
     int inflight_reads = 0;
@@ -161,7 +189,11 @@ struct KvSsdTier::Impl {
     // Drain any already-completed I/O packets without blocking (or wait if wait_one=true).
     bool poll_completions(bool wait_one, std::string& err) {
         Completion comps[64];
-        const int n = file.wait(comps, 64, wait_one ? -1 : 0);
+        int n = 0;
+        {
+            IoWaitGuard wg(wait_one);
+            n = file.wait(comps, 64, wait_one ? -1 : 0);
+        }
         for (int i = 0; i < n; ++i) {
             if (comps[i].tag == DirectFile::WAKE_TAG) continue;
             if (!comps[i].ok) {
@@ -199,57 +231,83 @@ struct KvSsdTier::Impl {
         return true;
     }
 
-    // Evict coldest unpinned slot (sync writeback if dirty).
+    // Evict coldest unpinned slot (batched parallel QD=32 writeback when cold tail is dirty).
     // Calls `before_evict` at most once (via `evict_synced` guard) before modifying a live resident slot.
     int32_t acquire_slot(std::string& err, void (*before_evict)(void*) = nullptr, void* before_evict_ctx = nullptr,
                          bool* evict_synced = nullptr) {
-        int32_t cur = lru_tail;
-        while (cur != -1) {
-            SlotMeta& m = slots[cur];
-            if (m.inflight_read || m.inflight_write) {
+        if (inflight_writes > 0 || inflight_reads > 0) {
+            if (!poll_completions(false, err)) return -1;
+        }
+        for (;;) {
+            int32_t cur = lru_tail;
+            while (cur != -1) {
+                SlotMeta& m = slots[cur];
+                if (m.inflight_read || m.inflight_write) {
+                    cur = m.next;
+                    continue;
+                }
+                const bool stale = (m.layer < 0) || (m.generation != layer_gen[size_t(m.layer)]);
+                if (stale) {
+                    m.layer = -1;
+                    m.sp_id = -1;
+                    m.pin_count = 0;
+                    m.transient_pins = 0;
+                    m.dirty = false;
+                    return cur;
+                }
+                if (m.pin_count == 0 && m.transient_pins == 0) {
+                    if (before_evict != nullptr && (evict_synced == nullptr || !*evict_synced)) {
+                        before_evict(before_evict_ctx);
+                        if (evict_synced) *evict_synced = true;
+                    }
+                    // Evict this cold super-page: batch-submit up to 32 cold dirty super-pages in parallel
+                    // so subsequent evictions find clean slots without stalling at QD=1.
+                    if (m.dirty) {
+                        static const bool verify_crc = std::getenv("STRATA_KV_SSD_VERIFY") != nullptr;
+                        constexpr int kWriteBatch = 32;
+                        int submitted = 0;
+                        int32_t scan = cur;
+                        while (scan != -1 && submitted < kWriteBatch) {
+                            SlotMeta& sm = slots[scan];
+                            if (sm.layer >= 0 && sm.generation == layer_gen[size_t(sm.layer)] &&
+                                sm.dirty && !sm.inflight_read && !sm.inflight_write &&
+                                sm.pin_count == 0 && sm.transient_pins == 0) {
+                                if (verify_crc) {
+                                    dbg_crc[make_sp_key(sm.layer, sm.sp_id)] = hash_bytes(slot_data(scan), sp_disk_bytes);
+                                }
+                                const uint64_t off = sp_file_offset(sm.layer, sm.sp_id);
+                                sm.inflight_write = true;
+                                ++inflight_writes;
+                                if (!file.submit_write(off, slot_data(scan), sp_disk_bytes,
+                                                       make_io_tag(true, sm.layer, scan), err)) {
+                                    sm.inflight_write = false;
+                                    --inflight_writes;
+                                    if (scan == cur) return -1;
+                                    break;
+                                }
+                                ++st.ssd_write_sp;
+                                ++submitted;
+                            }
+                            scan = sm.next;
+                        }
+                        if (!wait_slot_io(cur, err)) return -1;
+                    }
+                    set_page_table_sp(m.layer, m.sp_id, -1);
+                    sp_map.erase(make_sp_key(m.layer, m.sp_id));
+                    m.layer = -1;
+                    m.sp_id = -1;
+                    m.dirty = false;
+                    ++st.evictions;
+                    return cur;
+                }
                 cur = m.next;
+            }
+            // If all unpinned cold slots were temporarily in-flight, wait for a completion and retry.
+            if (inflight_writes > 0 || inflight_reads > 0) {
+                if (!poll_completions(true, err)) return -1;
                 continue;
             }
-            const bool stale = (m.layer < 0) || (m.generation != layer_gen[size_t(m.layer)]);
-            if (stale) {
-                m.layer = -1;
-                m.sp_id = -1;
-                m.pin_count = 0;
-                m.transient_pins = 0;
-                m.dirty = false;
-                return cur;
-            }
-            if (m.pin_count == 0 && m.transient_pins == 0) {
-                if (before_evict != nullptr && (evict_synced == nullptr || !*evict_synced)) {
-                    before_evict(before_evict_ctx);
-                    if (evict_synced) *evict_synced = true;
-                }
-                // Evict this cold super-page: write back to NVMe if dirty before removing mapping
-                if (m.dirty) {
-                    static const bool verify_crc = std::getenv("STRATA_KV_SSD_VERIFY") != nullptr;
-                    if (verify_crc) {
-                        dbg_crc[make_sp_key(m.layer, m.sp_id)] = hash_bytes(slot_data(cur), sp_disk_bytes);
-                    }
-                    const uint64_t off = sp_file_offset(m.layer, m.sp_id);
-                    m.inflight_write = true;
-                    ++inflight_writes;
-                    if (!file.submit_write(off, slot_data(cur), sp_disk_bytes, make_io_tag(true, m.layer, cur), err)) {
-                        m.inflight_write = false;
-                        --inflight_writes;
-                        return -1;
-                    }
-                    ++st.ssd_write_sp;
-                    if (!wait_slot_io(cur, err)) return -1;
-                }
-                set_page_table_sp(m.layer, m.sp_id, -1);
-                sp_map.erase(make_sp_key(m.layer, m.sp_id));
-                m.layer = -1;
-                m.sp_id = -1;
-                m.dirty = false;
-                ++st.evictions;
-                return cur;
-            }
-            cur = m.next;
+            break;
         }
         err = "KvSsdTier: L2 pool exhausted (all slots pinned or in-flight)";
         return -1;
@@ -544,7 +602,7 @@ bool KvSsdTier::submit_prefetch(int layer, const int32_t* cand_blocks, int n_can
             ++impl_->st.layer_hits[layer];
             // Pin hit slots transiently too so later misses in this same batch cannot evict them
             ++impl_->slots[hit_sid].transient_pins;
-            pend.push_back(hit_sid);
+            pend.push_back(Impl::PendingSlot{hit_sid, false});
             continue;
         }
         // Miss: acquire Cold slot, mark resident in map + pin transiently, issue async NVMe read
@@ -579,7 +637,7 @@ bool KvSsdTier::submit_prefetch(int layer, const int32_t* cand_blocks, int n_can
         ++impl_->st.l2_misses;
         ++impl_->st.layer_misses[layer];
         ++impl_->st.ssd_read_sp;
-        pend.push_back(sid);
+        pend.push_back(Impl::PendingSlot{sid, true});
     }
 
     ++impl_->st.batches;
@@ -594,9 +652,10 @@ bool KvSsdTier::finish_prefetch(int layer, std::string& err) {
     if (pend.empty()) return true;
     const double t0 = now_us();
     static const bool verify_crc = std::getenv("STRATA_KV_SSD_VERIFY") != nullptr;
-    for (int32_t sid : pend) {
+    for (const Impl::PendingSlot& ps : pend) {
+        const int32_t sid = ps.sid;
         if (!impl_->wait_slot_io(sid, err)) return false;
-        if (verify_crc) {
+        if (verify_crc && ps.from_ssd) {
             const SlotMeta& m = impl_->slots[sid];
             auto it = impl_->dbg_crc.find(make_sp_key(m.layer, m.sp_id));
             if (it != impl_->dbg_crc.end()) {
@@ -828,6 +887,22 @@ KvSsdStats KvSsdTier::stats() const {
 void KvSsdTier::reset_stats() {
     std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->st = KvSsdStats{};
+}
+
+bool KvSsdTier::io_waiting() {
+    return g_kv_ssd_io_waiters.load(std::memory_order_acquire) > 0;
+}
+
+void KvSsdTier::wait_io_idle(uint32_t timeout_ms) {
+    if (g_kv_ssd_io_waiters.load(std::memory_order_acquire) <= 0) return;
+    std::unique_lock<std::mutex> lk(g_kv_ssd_io_mu);
+    g_kv_ssd_io_sleepers.fetch_add(1, std::memory_order_seq_cst);
+    if (g_kv_ssd_io_waiters.load(std::memory_order_seq_cst) > 0) {
+        g_kv_ssd_io_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [] {
+            return g_kv_ssd_io_waiters.load(std::memory_order_acquire) <= 0;
+        });
+    }
+    g_kv_ssd_io_sleepers.fetch_sub(1, std::memory_order_relaxed);
 }
 
 }  // namespace strata::core

@@ -4690,7 +4690,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }();
         bool republished = false;
         while (*seq < want) {
-            strata_cpu_pause();
+            if (qsa_kv_ssd_io_waiting()) {
+                qsa_kv_ssd_wait_io_idle(5);
+                if (*seq >= want) break;
+                spins = 1023u;
+            } else {
+                strata_cpu_pause();
+            }
             if ((++spins & 1023u) != 0) continue;
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
@@ -6223,7 +6229,13 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         uint32_t spins = 0;
         progress_at("verify batch: waiting for the GPU to reach layer", l);
         while (*seq < want) {
-            strata_cpu_pause();
+            if (qsa_kv_ssd_io_waiting()) {
+                qsa_kv_ssd_wait_io_idle(5);
+                if (*seq >= want) break;
+                spins = 1023u;
+            } else {
+                strata_cpu_pause();
+            }
             if ((++spins & 1023u) != 0) continue;
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
@@ -6856,6 +6868,10 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         const int64_t l = lb_ + fl_k_ / G;
         const uint32_t want = (uint32_t) (fl_k_ + 1);
         if (*(volatile uint32_t*) h_seq_ < want) {
+            if (qsa_kv_ssd_io_waiting()) {
+                qsa_kv_ssd_wait_io_idle(5);
+                if (*(volatile uint32_t*) h_seq_ >= want) continue;
+            }
             const double now = now_ms();
             if (now - fl_flush_ms_ > 2.0) {   // flush WDDM and notice a dead graph, as run() does
                 fl_flush_ms_ = now;

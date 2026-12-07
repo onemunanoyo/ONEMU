@@ -295,9 +295,11 @@ void qsa_set_kv_resident(int64_t cells);
 void qsa_set_kv_ssd_tier(bool enabled, const std::string& ssd_path, uint64_t l2_mb, uint32_t pages_per_sp = 16,
                          int max_slots = 1);
 bool qsa_kv_ssd_enabled();
+bool qsa_kv_ssd_io_waiting();
+void qsa_kv_ssd_wait_io_idle(uint32_t timeout_ms);
 void qsa_kv_ssd_prepare_write(int64_t pos_first, int64_t n_tokens, int64_t page_size, void* stream);
 void qsa_kv_ssd_prepare_write_layer(const QsaState& st, int64_t pos_first, int64_t n_tokens, int64_t page_size, void* stream);
-void qsa_kv_ssd_print_stats(bool reset_after = false);
+void qsa_kv_ssd_print_stats(bool reset_after = false, const char* phase = nullptr);
 void qsa_kv_ssd_shutdown();
 /// THE ELASTIC K/V (--kv-grow; vmm.hpp).  A mode-0 state's K/V pools get addresses for every cell of the context but
 /// physical memory only for the first `init_cells`; `qsa_kv_elastic_grow` maps more as the context grows (from

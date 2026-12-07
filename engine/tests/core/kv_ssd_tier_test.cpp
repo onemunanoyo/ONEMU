@@ -102,6 +102,132 @@ void test_bit_exact_and_lru(const std::string& dir) {
     std::filesystem::remove(path);
 }
 
+void test_k8v4_planes_rmw_pinning_reset(const std::string& dir) {
+    std::printf("=== [Suite 2] K8V4 AoS Planes / Partial-SP RMW / QD=32 Eviction / Active-Write Pin / reset_layer ===\n");
+    const std::string path = dir + "\\test_k8v4_rmw.kv";
+    std::filesystem::remove(path);
+
+    // K8V4 planes per logical block (4 cells): K_q8 (2048 B) + K_scale (64 B) + V_q4 (1152 B) = 3264 B
+    constexpr int64_t plane_lens[3] = {2048, 64, 1152};
+    constexpr uint32_t kBlockBytes = 3264;
+
+    KvSsdConfig cfg;
+    cfg.n_layers = 4;
+    cfg.max_blocks_per_layer = 4096;
+    cfg.block_bytes = kBlockBytes;
+    cfg.pages_per_superpage = 16;             // 16 * 3264 = 52,224 B -> 53,248 B (52 KiB, 1.9% pad)
+    cfg.l2_budget_bytes = 48ull * 53248ull;   // Tight 48-slot L2 -> heavy QD=32 writebacks
+    cfg.ssd_path = path;
+
+    KvSsdTier tier;
+    std::string err;
+    if (!tier.init(cfg, err)) {
+        std::fprintf(stderr, "k8v4 init failed: %s\n", err.c_str());
+        std::exit(1);
+    }
+    assert(tier.superpage_disk_bytes() == 53248);
+    assert(tier.num_l2_superpages() == 48);
+    assert(!KvSsdTier::io_waiting());
+    KvSsdTier::wait_io_idle(5);
+
+    // 1. Write 24 full blocks + 8 partial blocks (blocks 0..23 = SP 0 full + SP 1 half [16..23]) on layers 0 & 1
+    //    via write_blocks_planes (SoA -> AoS conversion).
+    auto make_plane_block = [&](int layer, int32_t b, std::vector<uint8_t>& out) {
+        out.resize(kBlockBytes);
+        fill_pattern(out, layer + 100, b);
+    };
+    const int32_t n_init = 24;
+    for (int layer = 0; layer < 2; ++layer) {
+        std::vector<uint8_t> p0(size_t(n_init) * size_t(plane_lens[0]));
+        std::vector<uint8_t> p1(size_t(n_init) * size_t(plane_lens[1]));
+        std::vector<uint8_t> p2(size_t(n_init) * size_t(plane_lens[2]));
+        std::vector<uint8_t> tmp;
+        for (int32_t i = 0; i < n_init; ++i) {
+            make_plane_block(layer, i, tmp);
+            std::memcpy(p0.data() + size_t(i) * size_t(plane_lens[0]), tmp.data(), size_t(plane_lens[0]));
+            std::memcpy(p1.data() + size_t(i) * size_t(plane_lens[1]), tmp.data() + plane_lens[0], size_t(plane_lens[1]));
+            std::memcpy(p2.data() + size_t(i) * size_t(plane_lens[2]), tmp.data() + plane_lens[0] + plane_lens[1], size_t(plane_lens[2]));
+        }
+        const uint8_t* ptrs[3] = {p0.data(), p1.data(), p2.data()};
+        if (!tier.write_blocks_planes(layer, 0, n_init, ptrs, plane_lens, 3, err)) {
+            std::fprintf(stderr, "write_blocks_planes failed: %s\n", err.c_str());
+            std::exit(1);
+        }
+    }
+
+    // 2. Flood L2 with 80 dirty superpages on layers 2 & 3 to force QD=32 eviction of layers 0 & 1 SP 0..1 to NVMe!
+    std::vector<uint8_t> filler(kBlockBytes);
+    for (int sp = 0; sp < 80; ++sp) {
+        const int layer = 2 + (sp & 1);
+        const int32_t b = sp * 16;
+        fill_pattern(filler, layer + 500, b);
+        if (!tier.write_block(layer, b, filler.data(), err)) {
+            std::fprintf(stderr, "flood write_block failed: %s\n", err.c_str());
+            std::exit(1);
+        }
+    }
+    assert(tier.l2_page_table(0)[16] == -1); // SP 1 of layer 0 was evicted to NVMe
+    assert(tier.l2_page_table(1)[16] == -1); // SP 1 of layer 1 was evicted to NVMe
+
+    // 3. Partial-SP RMW via prepare_write_all_layers + simulated GPU UVA direct write to blocks 24..31 (second half of SP 1)!
+    //    If RMW were missing, blocks 16..23 would be clobbered with zeros/stale bytes!
+    if (!tier.prepare_write_all_layers(2, 24, 32, err)) {
+        std::fprintf(stderr, "prepare_write_all_layers failed: %s\n", err.c_str());
+        std::exit(1);
+    }
+    for (int layer = 0; layer < 2; ++layer) {
+        std::vector<uint8_t> tmp;
+        for (int32_t b = 24; b < 32; ++b) {
+            const int32_t lp = tier.l2_page_table(layer)[b];
+            assert(lp >= 0);
+            uint8_t* dst = tier.l2_slot_ptr(lp / 16) + size_t(lp % 16) * kBlockBytes;
+            make_plane_block(layer, b, tmp);
+            std::memcpy(dst, tmp.data(), kBlockBytes);
+        }
+    }
+
+    // 4. Verify all 32 blocks (0..31) on both layer 0 and layer 1 are 100% bit-exact after reload
+    std::vector<int32_t> all_b(32);
+    std::iota(all_b.begin(), all_b.end(), 0);
+    std::vector<uint8_t> expected;
+    for (int layer = 0; layer < 2; ++layer) {
+        if (!tier.ensure_resident(layer, all_b.data(), (int) all_b.size(), err)) {
+            std::fprintf(stderr, "ensure_resident k8v4 failed: %s\n", err.c_str());
+            std::exit(1);
+        }
+        for (int32_t b = 0; b < 32; ++b) {
+            const int32_t lp = tier.l2_page_table(layer)[b];
+            assert(lp >= 0);
+            const uint8_t* got = tier.l2_slot_ptr(lp / 16) + size_t(lp % 16) * kBlockBytes;
+            make_plane_block(layer, b, expected);
+            assert(std::memcmp(got, expected.data(), kBlockBytes) == 0);
+        }
+    }
+
+    // 5. Verify reset_layer(0) resets ONLY layer 0 while layer 1 remains intact and readable
+    tier.reset_layer(0);
+    assert(tier.l2_page_table(0)[0] == -1);
+    assert(tier.l2_page_table(0)[16] == -1);
+    if (!tier.ensure_resident(1, all_b.data(), (int) all_b.size(), err)) {
+        std::fprintf(stderr, "ensure_resident layer 1 after reset_layer(0) failed: %s\n", err.c_str());
+        std::exit(1);
+    }
+    for (int32_t b = 0; b < 32; ++b) {
+        const int32_t lp = tier.l2_page_table(1)[b];
+        assert(lp >= 0);
+        const uint8_t* got = tier.l2_slot_ptr(lp / 16) + size_t(lp % 16) * kBlockBytes;
+        make_plane_block(1, b, expected);
+        assert(std::memcmp(got, expected.data(), kBlockBytes) == 0);
+    }
+
+    const KvSsdStats st = tier.stats();
+    assert(st.rmw_reads >= 2);
+    std::printf("PASS: K8V4 64/64 blocks bit-exact across SoA->AoS planes, QD=32 eviction, partial-SP RMW (rmw=%llu) & isolated reset_layer\n\n",
+                (unsigned long long) st.rmw_reads);
+    tier.shutdown();
+    std::filesystem::remove(path);
+}
+
 void bench_1m_qwen4_trace(const std::string& dir, uint32_t pages_per_sp, uint64_t l2_mib) {
     const std::string path = dir + "\\qwen4_1m_q4.kv";
     KvSsdConfig cfg;
@@ -251,6 +377,7 @@ int main() {
     std::filesystem::create_directories(bench_dir);
 
     test_bit_exact_and_lru(bench_dir);
+    test_k8v4_planes_rmw_pinning_reset(bench_dir);
     bench_1m_qwen4_trace(bench_dir, 16, 512);  // M=16 (36 KiB), 512 MiB L2
     bench_1m_qwen4_trace(bench_dir, 32, 512);  // M=32 (72 KiB), 512 MiB L2
     bench_1m_qwen4_trace(bench_dir, 16, 1024); // M=16 (36 KiB), 1024 MiB L2

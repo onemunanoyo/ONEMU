@@ -115,6 +115,11 @@ public:
     KvSsdStats stats() const;
     void reset_stats();
 
+    // True while any thread is inside a blocking DirectFile IOCP wait.
+    static bool io_waiting();
+    // Sleep on a condition variable until active blocking DirectFile I/O finishes (or timeout_ms elapses).
+    static void wait_io_idle(uint32_t timeout_ms);
+
 private:
     struct Impl;
     Impl* impl_ = nullptr;
