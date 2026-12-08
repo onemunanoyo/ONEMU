@@ -90,6 +90,10 @@ def main() -> None:
             lines.append(f"| `{k}` | `{hw[k]}` |")
     eng_ver = records[-1].get("engine", {}).get("info", {}).get("engine", "unknown")
     lines.append(f"| `strata_engine` | `{eng_ver}` |")
+    lines.append("| `base_model_hf` | `onemunanoyo/Qwen4-35B-A3B-Abliterated-GGUF` (`UD-Q4_K_XL`) |")
+    lines.append("| `model_gguf_size` | `33.75 GiB` total (`23.02 GiB` trunk + `10.73 GiB` PLE; runtime `22.47 GiB` trunk / `19.92 GiB` MoE arena + `10.73 GiB` mmap PLE) |")
+    lines.append("| `mtp_draft_head` | `unsloth/Qwen4-35B-A3B-GGUF` latest `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (`1.87 GiB`, Dec 7 update) packed as Strata `IQ4_NL` (`542 MiB` VRAM) |")
+    lines.append("| `kv_precision` | `K8V4` (`--kv k8v4`, `--kv-resident 4096`) |")
     lines.append("")
 
     seen_ds: dict[str, dict[str, Any]] = {}

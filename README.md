@@ -17,7 +17,9 @@ On a 32 GB RAM PC running a 35B MoE model (`19.92 GiB` expert arena), requesting
 
 ONEMU eliminates the 1M RAM cliff by unifying **VRAM (Tier 1)**, a bounded **Host RAM Cache (Tier 2, Exact-LRU)**, and **unbuffered DirectFile NVMe (Tier 3)** behind zero-approximation Block-Major (AoS) superpages—keeping all MoE experts resident in RAM with **100% bit-exact parity** against `--kv-tier ram`.
 
-### Key Results at a Glance *(RTX 5060 8 GB / 32 GB RAM / Gen4 NVMe, `Qwen4-35B-A3B` K8V4)*
+### Key Results at a Glance
+
+> **Tested Setup:** RTX 5060 (8 GB VRAM) / 32 GB RAM / Gen4 NVMe · **[`onemunanoyo/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/onemunanoyo/Qwen4-35B-A3B-Abliterated-GGUF) (`UD-Q4_K_XL`, `33.75 GiB` GGUF: `23.02 GiB` trunk + `10.73 GiB` PLE, `19.92 GiB` MoE arena)** + updated latest Unsloth MTP (`Q8_0` `1.87 GiB` → Strata `IQ4_NL`, `542 MiB` VRAM) · `--kv k8v4` (`8.12 GiB` at 1M).
 
 | Benchmark | Result | Details |
 |---|---|---|
@@ -76,9 +78,9 @@ cd ONEMU
 .\scripts\mflashkv\build_windows.ps1 -UnitTestOnly
 ```
 
-### 2. (Optional) Pack Unsloth MTP Draft Head as `iq4_nl`
+### 2. (Optional) Pack the Latest Unsloth MTP Draft Head as `iq4_nl`
 
-Packing `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` into `iq4_nl` cuts MTP VRAM from **929 MiB → 543 MiB** (+386 MiB freed for VRAM expert slots at 1M context):
+Packing the updated Dec 7 `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (`1.87 GiB`) from [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) into Strata's `iq4_nl` format (used on top of [`onemunanoyo/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/onemunanoyo/Qwen4-35B-A3B-Abliterated-GGUF) `UD-Q4_K_XL`) cuts MTP VRAM from **929 MiB → 542 MiB** (+387 MiB freed for VRAM expert slots at 1M context):
 
 ```powershell
 hf download unsloth/Qwen4-35B-A3B-GGUF MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --local-dir .\mtp-download
