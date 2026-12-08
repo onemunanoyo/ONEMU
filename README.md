@@ -1,8 +1,8 @@
-# Jimoto-no-MFlashKV
+# ONEMU — On-demand NVMe-enabled Memory Unification
 
-**Bit-exact 3-tier NVMe KV cache (`VRAM (Tier 1) -> Host RAM Cache (Tier 2) -> NVMe (Tier 3)`) built on [Strata](https://github.com/Niko1221/Strata), running 35B MoE (`Qwen4-35B-A3B`) at 1M context (`ctx=1,048,576`) with K8V4 + MTP on an 8 GB VRAM GPU.**
+**Bit-exact 3-tier NVMe KV cache (`VRAM (Tier 1) -> Host RAM Cache (Tier 2) -> NVMe (Tier 3)`) built on [Strata](https://github.com/Niko1221/Strata), running 35B MoE (`Qwen4-35B-A3B`) at 1M context (`ctx=1,048,576`) with K8V4 + MTP on an 8 GB VRAM GPU.** *(Formerly `Jimoto-no-MFlashKV`.)*
 
-> 🇯🇵 **日本語概要**: RTX 5060（8 GB VRAM）＋ 32 GB RAM の一般的なコンシューマ PC で、35B MoE モデルを **フル 1M コンテキスト（`1,048,000` トークン完走）・高精度 K8V4 KV キャッシュ・MTP 投機デコード有効** のまま **RAM 版と 100% ビット完全一致** で動かすための MFlashKV 風 3 階層 NVMe KV ページャ（`VRAM -> Host RAM Cache -> NVMe`）実装です。公開ベンチマーク（`openai/mrcr` 242K・`RMT-team/babilong` 255K）で **RAM vs SSD 100% ビット完全一致（CRCエラー 0）** を実証し、`--kv-cache-mb auto` 連続計測では **256K＝55.5 tok/s、512K＝37.4 tok/s、768K＝32.2 tok/s、フル 1M（1,048,000 tok・8.12 GiB KV）＝19.8 tok/s** をゼロエラーで実測しています。
+> 🇯🇵 **日本語概要**: **ONEMU**（*On-demand NVMe-enabled Memory Unification*）は、RTX 5060（8 GB VRAM）＋ 32 GB RAM の一般的なコンシューマ PC で、35B MoE モデルを **フル 1M コンテキスト（`1,048,000` トークン完走）・高精度 K8V4 KV キャッシュ・MTP 投機デコード有効** のまま **RAM 版と 100% ビット完全一致** で動かすための 3 階層 NVMe KV ページャ（`VRAM -> Host RAM Cache -> NVMe`）実装です。公開ベンチマーク（`openai/mrcr` 242K・`RMT-team/babilong` 255K）で **RAM vs SSD 100% ビット完全一致（CRCエラー 0）** を実証し、`--kv-cache-mb auto` 連続計測では **256K＝55.5 tok/s、512K＝37.4 tok/s、768K＝32.2 tok/s、フル 1M（1,048,000 tok・8.12 GiB KV）＝19.8 tok/s** をゼロエラーで実測しています。
 >
 > Upstream Strata documentation is preserved at [docs/STRATA_UPSTREAM_README.md](docs/STRATA_UPSTREAM_README.md).
 
@@ -37,7 +37,7 @@ Fixed `--expert-cache 512`, `--pcie-frac 0`, greedy (`temp=0`), `RAM Cache = 512
 
 - **262K 4-Turn Continuous Conversation** (`--prompt-cache 2` resume at 242.7K–243.0K ctx): Turns 2–4 all **PASS** with **1,486–1,502 ms TTFT**, **16.60–23.29 tok/s** decode, **69.6%–75.9% RAM Hit**, and **2.62–4.40 GB** NVMe read per turn.
 - `*` Strata's native IQ pack enforces `--spec >= 2` (rejecting `--spec 0`), so MTP-OFF baselines disable MTP & extended lookup (`--spec 2 --lookup-max-t 0`, no `--mtp`) and report `Drafts Acc/Off` transparently in [`AUDIT_REPORT.md`](bench/mflashkv_audit/AUDIT_REPORT.md).
-- `†` At **994,974 tokens** (5,006 turns, YaRN 4×), 1× cold prefill (`8,028.26 GB R / 9.25 GB W`) + 5-seed instant `RESUME 994,969` (`<0.4 s`, `13.4–17.5 GB R/seed`) completed with **0 OOM / 0 crashes**. The model recalled the exact 10-char random prefix (`jwxu3zu301`), play title (`The Mysterious Gloves`), and opening scene, but paraphrased later parts of the 625-tok play (YaRN-4× extrapolation limit of the 262K-native base model, separate from MFlashKV storage fidelity).
+- `†` At **994,974 tokens** (5,006 turns, YaRN 4×), 1× cold prefill (`8,028.26 GB R / 9.25 GB W`) + 5-seed instant `RESUME 994,969` (`<0.4 s`, `13.4–17.5 GB R/seed`) completed with **0 OOM / 0 crashes**. The model recalled the exact 10-char random prefix (`jwxu3zu301`), play title (`The Mysterious Gloves`), and opening scene, but paraphrased later parts of the 625-tok play (YaRN-4× extrapolation limit of the 262K-native base model, separate from ONEMU storage fidelity).
 
 ### 3. 262K Host RAM Cache Capacity Sweep (`256 / 512 / 1024 / 2048 MiB`, MRCR 242K, MTP ON)
 
@@ -54,19 +54,19 @@ Fixed `--expert-cache 512`, `--pcie-frac 0`, greedy (`temp=0`), `RAM Cache = 512
 
 Measured on **Windows 11 x64 / NVIDIA RTX 5060 (8 GB VRAM, `sm_120`) / 32 GB System RAM / Gen4 NVMe SSD** with `Qwen4-35B-A3B` (`UD-Q4_K_XL`, 19.92 GiB MoE arena) + updated Dec 7 Unsloth MTP packed as `iq4_nl` (543 MiB VRAM), **`--kv k8v4`**, **`--kv-resident 4096`**, **`--prefill 512`**, identical prompts (`128` generated tokens):
 
-### Head-to-Head: Stock Strata (`--kv-tier ram`) vs Jimoto-no-MFlashKV (`--kv-tier ssd`)
+### Head-to-Head: Stock Strata (`--kv-tier ram`) vs ONEMU (`--kv-tier ssd`)
 
 | Configuration | `--max-context` | Host RAM Cache | MoE RAM Arena | VRAM Expert Slots | Depth 64 | Depth 65K | Depth 131K | Depth 262K |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | **Stock Strata (`ram`)** | **262,144 (262K)** | 1.99 GiB | 19.92 GiB (100% RAM) | 512 (1009 MiB) | **89.45 tok/s** | **82.99 tok/s** | **81.38 tok/s** | **68.58 tok/s** *(262K cap)* |
-| **MFlashKV (`ssd`, RAM Cache 512M)** | **262,144 (262K)** | **0.50 GiB** | **19.92 GiB (100% RAM)** | **543** (1071 MiB) | **90.46 tok/s** | **68.00 tok/s** | **72.05 tok/s** | **23.28 tok/s** *(4.1× overflow)* |
-| **MFlashKV (`ssd`, RAM Cache 2.0G)** | **262,144 (262K)** | **2.00 GiB** | **19.92 GiB (100% RAM)** | **543** (1071 MiB) | **90.15 tok/s** | **70.49 tok/s** | **97.17 tok/s** | **65.78 tok/s** *(RAM Hit 99.6%)* |
+| **ONEMU (`ssd`, RAM Cache 512M)** | **262,144 (262K)** | **0.50 GiB** | **19.92 GiB (100% RAM)** | **543** (1071 MiB) | **90.46 tok/s** | **68.00 tok/s** | **72.05 tok/s** | **23.28 tok/s** *(4.1× overflow)* |
+| **ONEMU (`ssd`, RAM Cache 2.0G)** | **262,144 (262K)** | **2.00 GiB** | **19.92 GiB (100% RAM)** | **543** (1071 MiB) | **90.15 tok/s** | **70.49 tok/s** | **97.17 tok/s** | **65.78 tok/s** *(RAM Hit 99.6%)* |
 | **Stock Strata (`ram`)** | **1,048,576 (1M)** | **7.97 GiB** (+1G MTP) | **0 GiB (SSD spill!)** | **0** | **3.11 tok/s** | *(~1 hr prefill)* | *(impractical)* | *(impractical)* |
-| **MFlashKV (`ssd`, RAM Cache 512M)** | **1,048,576 (1M)** | **0.50 GiB** | **19.92 GiB (100% RAM)** | **64** (128 MiB) | **83.68 tok/s** | **76.96 tok/s** | **53.94 tok/s** | — |
-| **MFlashKV (`ssd`, RAM Cache 1.5G)** | **1,048,576 (1M)** | **1.50 GiB** | **19.92 GiB (100% RAM)** | **62** (124 MiB) | — | — | **78.69 tok/s** | **42.85 tok/s** *(NVMe overflow)* |
-| **MFlashKV (`ssd`, RAM Cache 2.0G)** | **1,048,576 (1M)** | **2.00 GiB** | **19.92 GiB (100% RAM)** | **60–66** | **81.59 tok/s** | **57.24 tok/s** | **57.41 tok/s** | **52.46 tok/s** *(RAM Hit 99.4%)* |
+| **ONEMU (`ssd`, RAM Cache 512M)** | **1,048,576 (1M)** | **0.50 GiB** | **19.92 GiB (100% RAM)** | **64** (128 MiB) | **83.68 tok/s** | **76.96 tok/s** | **53.94 tok/s** | — |
+| **ONEMU (`ssd`, RAM Cache 1.5G)** | **1,048,576 (1M)** | **1.50 GiB** | **19.92 GiB (100% RAM)** | **62** (124 MiB) | — | — | **78.69 tok/s** | **42.85 tok/s** *(NVMe overflow)* |
+| **ONEMU (`ssd`, RAM Cache 2.0G)** | **1,048,576 (1M)** | **2.00 GiB** | **19.92 GiB (100% RAM)** | **60–66** | **81.59 tok/s** | **57.24 tok/s** | **57.41 tok/s** | **52.46 tok/s** *(RAM Hit 99.4%)* |
 
-> **Why this matters**: On a 32 GB RAM machine, requesting `--max-context 1048576` on stock Strata pins 7.97 GiB of KV + ~1 GiB of MTP host backup, starving the 19.92 GiB MoE expert arena (`arena_mib=0`) and collapsing decode from **89.45 → 3.11 tok/s** (reading 49.3 GB from SSD just for 128 tokens at a 64-token prompt). **Jimoto-no-MFlashKV eliminates the 1M RAM cliff completely — 26.9× faster at 1M context (3.11 → 83.68 tok/s)**, holding **97% of Stock 262K's speed at 131K (78.69 vs 81.38 tok/s)** and sustaining **52.46 tok/s at 262K** (`RAM Cache = 2.0 GiB`, only 54 ms total NVMe overhead) or **42.85 tok/s** (`RAM Cache = 1.5 GiB`) even while spilling active KV onto NVMe.
+> **Why this matters**: On a 32 GB RAM machine, requesting `--max-context 1048576` on stock Strata pins 7.97 GiB of KV + ~1 GiB of MTP host backup, starving the 19.92 GiB MoE expert arena (`arena_mib=0`) and collapsing decode from **89.45 → 3.11 tok/s** (reading 49.3 GB from SSD just for 128 tokens at a 64-token prompt). **ONEMU eliminates the 1M RAM cliff completely — 26.9× faster at 1M context (3.11 → 83.68 tok/s)**, holding **97% of Stock 262K's speed at 131K (78.69 vs 81.38 tok/s)** and sustaining **52.46 tok/s at 262K** (`RAM Cache = 2.0 GiB`, only 54 ms total NVMe overhead) or **42.85 tok/s** (`RAM Cache = 1.5 GiB`) even while spilling active KV onto NVMe.
 
 ### Full 0 → 1,048,000 (~1M) Continuous Run (`--kv-cache-mb auto` → `RAM Cache = 2,176 MiB`)
 
@@ -147,8 +147,8 @@ Key engineering pieces:
 ### 1. Clone, Build & Run Unit Tests (One Command)
 
 ```powershell
-git clone https://github.com/onemunanoyo/Jimoto-no-MFlashKV.git
-cd Jimoto-no-MFlashKV
+git clone https://github.com/onemunanoyo/ONEMU.git
+cd ONEMU
 
 # Build strata.exe AND run standalone CPU + DirectFile NVMe unit tests:
 .\scripts\mflashkv\build_windows.ps1 -RunUnitTest
