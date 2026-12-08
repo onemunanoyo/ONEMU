@@ -1,0 +1,410 @@
+=== STARTUP ===
+strata: sm_120 (Blackwell): 11 exact speed switches on by default (STRATA_SM120_PERF=0 turns them off, as does STRATA_DEFAULTS=026; a switch you set is kept): HC_UPMIX Q80_ROWS1 EXP_MODE SIDE_MIXER DEQUANT_SIDE QFUSE LFUSE PLE_COMPACT PLE_COPY_STREAM PREFILL_CPU_SHARE_NT PREFILL_NVFP4
+strata generate: NVIDIA (7.9 GiB): --prefill auto stays at 8192 so prompt loans do not cannibalize hot expert slots (#5199; STRATA_NV_CHUNK=16 or 1 raises it)
+strata generate: memory guard: limit 31.6 GiB (source: meminfo), current 11.6 GiB, reclaimable cache credited 0.0 GiB; available 20.0 GiB (MemAvailable 20.0 GiB), floor 2560 MiB
+strata: a model with K-quant experts (Unsloth UD-Q4/Q5/Q6_K_XL) reads its prompt on Strata's own kernels (Q4_K and Q5_K gate/up with a Q5_1 or Q8_0 down); the 'prompt kernels' line below gives the counts
+strata generate: native pack: <MODEL_PACK> experts (largest blob 2.30 MB), token embedding IQ4_NL in mapped host memory (273 MiB, 0.4 s)
+strata generate: 132 MiB of weights loaded from <MODEL_PACK> in 0.0 s (412 canonical tensors skipped: served natively)
+strata: STRATA_HC_Q8=1: 0.34 GiB of Q8_0 hyper-connection projections for the verify read
+strata generate: 496 native projection matrices, 1770.66 MiB of weights, in 1.6 s
+strata generate: PLE direct read probe: 41992 rows/s (fine)
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile <EXPERT_PROFILE>: 10240 ranked pairs, built for 10240 slots
+strata: skipped unused float64 RoPE table (reclaimed 64.0 MiB VRAM; native RoPE active)
+strata generate: KV streaming: 4096 of 262144 cells per QSA layer in VRAM, the K/V in 1.99 GiB of pinned RAM
+strata generate: PLE on, table 160003584 rows of <PLE_GGUF>
+strata generate: experimental native Q6_K head, 417177600 bytes, in 0.3 s
+strata generate: GPU 0: NVIDIA GeForce RTX 5060, compute capability 12.0
+strata: pinned-memory headroom: holding 800 MiB for the buffers allocated after the expert arena (released after it: 640 MiB; kept until needed: 160 MiB; STRATA_PIN_RESERVE_MIB changes it)
+strata generate: the expert arena needs 19.92 GiB of RAM and 16.62 GiB is available; waiting up to 20 s for it (another engine still exiting?) - 0 s so far (STRATA_ARENA_RAM_WAIT_S changes this)
+strata prefill: warmed the BF16 and FP16 GEMM libraries on GPU 0 in 990 ms (STRATA_PREFILL_WARM=0 skips)
+strata generate: the expert arena needs 19.92 GiB of RAM and 15.09 GiB is available; waiting up to 20 s for it (another engine still exiting?) - 5 s so far (STRATA_ARENA_RAM_WAIT_S changes this)
+strata generate: the expert arena needs 19.92 GiB of RAM and 15.10 GiB is available; waiting up to 20 s for it (another engine still exiting?) - 10 s so far (STRATA_ARENA_RAM_WAIT_S changes this)
+strata generate: the expert arena needs 19.92 GiB of RAM and 15.12 GiB is available; waiting up to 20 s for it (another engine still exiting?) - 15 s so far (STRATA_ARENA_RAM_WAIT_S changes this)
+strata: pinned-memory headroom: 640 MiB handed back after the expert arena
+strata generate: not enough RAM for the expert arena (it needs 19.92 GiB and 15.14 GiB is available (4.79 GiB short, after waiting)): this run reads the experts from the file, like --mmap-experts (slower; the answers are the same). To get the arena back, free that RAM and start again
+strata generate: not enough RAM for the expert arena (it needs 19.92 GiB and 15.14 GiB is available (4.79 GiB short, after waiting)): this run reads the experts from the file, like --mmap-experts (slower; the answers are the same). To get the arena back, free that RAM and start again
+strata generate: experts via mmap (not enough RAM for the expert arena: the same source as --mmap-experts; the GGUF shards in place, no experts.bin)
+strata generate: the file tier reads unbuffered (15.8 GiB available, 11.8 GiB of it still to be taken by the RAM copy, 8.2 GiB of experts read from the files: the file cache cannot keep them)
+strata generate: the mapped view of the experts is closed before startup load (1 GGUF shard unmapped; every expert outside RAM and VRAM is read unbuffered)
+strata generate: CPU pool tasks/phase: 24 (automatic), participating threads: 8
+strata generate: CPU pool: 7 workers by default (8 physical cores, 16 logical processors; bounded by every physical core but the host's)
+strata generate: 7 pool workers on logical processors 2,4,6,8,10,12,14, the host thread on 1 (draining too) (--host-core sibling)
+strata generate: CPU workers on logical processors 2,4,...,14 (7 workers, one per physical core; host on 1)
+strata aux cpus: not available on this system
+strata generate: expert cache 569 slots, 1.10 GiB of VRAM; policy is
+strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,
+                 so a reply can differ slightly from a run without the cache (same quality:
+                 bench/results/2026-09-27-cache-parity).
+                 PROFILE, ranked by routing frequency, no eviction.
+strata generate: pre-filled 569 of 569 slots from the profile in 0.9 s (1356 MB/s); slot 0 verified
+strata generate: R4 hit path ON - resident experts are computed on the GPU
+strata generate: 7 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.75.2)
+strata generate: token graph hit path: 569 resident experts, decided on the device
+strata: prompt kernels: chunks of 1024 tokens or more run 40 of 40 layers on the fused kernels; shorter chunks run 40 on the staged fused entry.
+FileExpertSource: available RAM 15.17 GiB, 15.60 GiB after the mapped experts left the process working set (#467)
+strata: the automatic RAM copy of 11.76 GiB does not fit the available RAM (15.60 GiB minus 4 GiB headroom and a 0.25 GiB margin); using 11.35 GiB
+FileExpertSource: RAM budget 11.35 GiB: 5859 of the 18.82 GiB of experts the GPU cache does not hold, by profile rank; the rest are read from the files
+FileExpertSource: the prompt path's lend region: 0 of its 348 slots keep their experts in RAM too (0.00 GiB of the budget's remaining 0.00 GiB)
+FileExpertSource: allocating 11.35 GiB page-locked cache complement
+FileExpertSource: before complement allocation: requested 11.35 GiB, available RAM 15.60 GiB, available commit 19.58 GiB (limit 48.58 GiB; the page files may grow by 0.00 GiB more), available virtual address space 131003.24 GiB
+FileExpertSource: copied cache complement through layer 8/40 (3.02 GiB, 2 s)
+FileExpertSource: copied cache complement through layer 16/40 (5.03 GiB, 3 s)
+FileExpertSource: copied cache complement through layer 24/40 (7.13 GiB, 4 s)
+FileExpertSource: copied cache complement through layer 32/40 (9.56 GiB, 5 s)
+FileExpertSource: copied cache complement through layer 40/40 (11.35 GiB, 6 s)
+FileExpertSource: mapped pinned cache complement ready: resident 11.35 GiB, pinned 11.35 GiB in 7 s; page-locked and mapped
+FileExpertSource: 0 of the prompt path's 348 lendable slots keep their experts in RAM too (the others are read from the file when lent: not enough RAM for them)
+FileExpertSource: WARNING: 348 of 348 lendable slots (100%) will read their experts from the pack during a long prompt; expect a slower prompt read on 50K+ token prompts (one measurement: 18% uncovered cost 26%). Free more RAM for the automatic RAM copy (the lend region comes after the ranked experts) and restart; the line above should read N of N.
+strata generate: WARNING: a prompt chunk of 768 tokens lends 348 cache slots to the prompt path, but only 0 of their experts fit in RAM: the others are read from the SSD on every chunk, and prompts can read ~3x slower than with --prefill auto (#669). A larger automatic RAM copy (the lend region comes after the ranked experts), or a smaller --prefill, keeps them all in RAM
+strata generate: resident RAM mode: 11.35 GiB of experts in RAM (page-locked), 569 in the GPU cache; adaptive swaps exchange them with the GPU cache (no file reads)
+strata generate: the file tier reads unbuffered (re-checked with the RAM copy built (11.35 GiB): 5.0 GiB available, 0.0 GiB of it still to be taken by the RAM copy, 8.6 GiB of experts read from the files: the file cache cannot keep them)
+strata serve: Windows commit: 7.8 GiB left of a 48.6 GiB limit (RAM + page file)
+strata serve: small expert cache: the default prompt path would read in chunks of 768 tokens (under 8192), so prompts are read the way that suits a card with little memory and, from two chunks, the layer-major walk (chunk 768 tokens); STRATA_PF_SMALL=0 keeps the default path, STRATA_PF_FUSED / STRATA_PREFILL_LAYER_MAJOR set by hand win
+strata: prefill plan: chunk 768, ring 8 kept: file set 8.5 GiB does not fit the page cache 0.0 GiB -> about 392.0 GB read from the drive per 32768-token prompt (43 chunks); no option does better (the set cannot fit: fewest passes win)
+strata: prefill plan inputs: 19.9 GiB experts, 1.1 GiB in the GPU caches, 11.4 GiB RAM copy (0 lend slots kept), file tier 7.5 GiB; 0.0 GiB available for the page cache (the file tier reads unbuffered: none); PCIe 12.0 GB/s; drive 1.50 GB/s (assumed); a 32768-token prompt
+strata serve: prompt chunk auto: 768 tokens, a 8-slot ring
+strata serve: the prompt path borrows 348 CUDA0 cache slots (0.68 GiB)
+strata hc: CUDA0: the hyper-connection read runs as staged (the norm per token and stream, the down projection's activations staged ahead by cp.async); checked bit for bit against the plain read on this card (STRATA_HC_SPLIT=1 or 0 for the earlier ones)
+strata verify: window up to 12 tokens, 87.7 MiB of device buffers
+strata serve: adaptive overlap: off: not in the resident RAM mode unless STRATA_ADAPT_OVERLAP_RESIDENT=1
+strata serve: 2079 MiB of VRAM free with everything loaded
+INFO logit_bias=1 context=262144 kv=k8v4 kv_resident=4096 expert_slots=569 experts=10240 expert_cache_mib=1123 expert_slots_primary=569 expert_cache_primary_mib=1123 spec=12 mtp_max=3 lookup=3 vram_free_mib=2079 cvec=0 arena_mib=11623 pool_workers=7 pcie_frac=0.00 spec_min_p=0.50 conversation_cache_mib=0 conversation_cache_slots=4 conversation_cache_min_free_mib=2560 conversation_cache_min_tokens=0 tail_role_token=-1 vram_elastic=0 prefill_cap=768 prefill_stages=1 stream_all_min=1024 prefill_pipe=0 engine=0.1.75.2
+strata verify: capturing the 1-token window (2079 MiB of VRAM free)
+strata verify: captured the 1-token window (upload no error, sync no error) in 10.5 ms
+strata verify: capturing the 2-token window (2075 MiB of VRAM free)
+strata verify: captured the 2-token window (upload no error, sync no error) in 8.5 ms
+strata verify: capturing the 3-token window (2071 MiB of VRAM free)
+strata verify: captured the 3-token window (upload no error, sync no error) in 7.9 ms
+strata verify: capturing the 4-token window (2065 MiB of VRAM free)
+strata verify: captured the 4-token window (upload no error, sync no error) in 6.9 ms
+strata verify: capturing the 5-token window (2059 MiB of VRAM free)
+strata verify: captured the 5-token window (upload no error, sync no error) in 8.2 ms
+strata verify: capturing the 12-token window (2053 MiB of VRAM free)
+strata verify: captured the 12-token window (upload no error, sync no error) in 16.0 ms
+strata serve: window warm-up: ms per width 1:319 2:155 3:101 4:94 5:90 12:142, total 960 ms
+READY 262144 stop hold holdb
+
+=== REQUEST ===
+strata serve: --lookup-max-t 12: MTP windows up to 3 tokens, window sizes 1,2,3,4,5,12
+RESUME 0
+PP 768 242383 6057 126.8
+PP 1536 242383 6057 253.6
+PP 2304 242383 6058 380.4
+PP 3072 242383 6058 507.1
+PP 3840 242383 6058 633.9
+PP 4608 242383 6058 760.6
+PP 5376 242383 6058 887.4
+PP 6144 242383 6059 1014.1
+PP 6912 242383 6059 1140.8
+PP 7680 242383 6059 1267.5
+PP 8448 242383 12259 689.1
+PP 9216 242383 12259 751.8
+PP 9984 242383 12260 814.4
+PP 10752 242383 12260 877.0
+PP 11520 242383 12260 939.6
+PP 12288 242383 12260 1002.3
+PP 13056 242383 12261 1064.9
+PP 13824 242383 12261 1127.5
+PP 14592 242383 12261 1190.1
+PP 15360 242383 12261 1252.7
+PP 16128 242383 18467 873.3
+PP 16896 242383 18467 914.9
+PP 17664 242383 18468 956.5
+PP 18432 242383 18468 998.1
+PP 19200 242383 18468 1039.6
+PP 19968 242383 18468 1081.2
+PP 20736 242383 18468 1122.8
+PP 21504 242383 18469 1164.4
+PP 22272 242383 18469 1205.9
+PP 23040 242383 18469 1247.5
+PP 23808 242383 24683 964.5
+PP 24576 242383 24683 995.7
+PP 25344 242383 24683 1026.8
+PP 26112 242383 24684 1057.9
+PP 26880 242383 24684 1089.0
+PP 27648 242383 24684 1120.1
+PP 28416 242383 24684 1151.2
+PP 29184 242383 24684 1182.3
+PP 29952 242383 24685 1213.4
+PP 30720 242383 24685 1244.5
+PP 31488 242383 30834 1021.2
+PP 32256 242383 30834 1046.1
+PP 33024 242383 30835 1071.0
+PP 33792 242383 30835 1095.9
+PP 34560 242383 30835 1120.8
+PP 35328 242383 30835 1145.7
+PP 36096 242383 30835 1170.6
+PP 36864 242383 30836 1195.5
+PP 37632 242383 30836 1220.4
+PP 38400 242383 30836 1245.3
+PP 39168 242383 37022 1058.0
+PP 39936 242383 37022 1078.7
+PP 40704 242383 37023 1099.4
+PP 41472 242383 37023 1120.2
+PP 42240 242383 37023 1140.9
+PP 43008 242383 37023 1161.7
+PP 43776 242383 37023 1182.4
+PP 44544 242383 37024 1203.1
+PP 45312 242383 37024 1223.9
+PP 46080 242383 37024 1244.6
+PP 46848 242383 43398 1079.5
+PP 47616 242383 43398 1097.2
+PP 48384 242383 43398 1114.9
+PP 49152 242383 43398 1132.6
+PP 49920 242383 43398 1150.3
+PP 50688 242383 43399 1168.0
+PP 51456 242383 43399 1185.7
+PP 52224 242383 43399 1203.3
+PP 52992 242383 43399 1221.0
+PP 53760 242383 43399 1238.7
+PP 54528 242383 50249 1085.1
+PP 55296 242383 50250 1100.4
+PP 56064 242383 50250 1115.7
+PP 56832 242383 50250 1131.0
+PP 57600 242383 50250 1146.3
+PP 58368 242383 50250 1161.5
+PP 59136 242383 50251 1176.8
+PP 59904 242383 50251 1192.1
+PP 60672 242383 50251 1207.4
+PP 61440 242383 50251 1222.7
+PP 62208 242383 56890 1093.5
+PP 62976 242383 56891 1107.0
+PP 63744 242383 56891 1120.5
+PP 64512 242383 56891 1134.0
+PP 65280 242383 56891 1147.5
+PP 66048 242383 56891 1160.9
+PP 66816 242383 56892 1174.4
+PP 67584 242383 56892 1187.9
+PP 68352 242383 56892 1201.4
+PP 69120 242383 56892 1214.9
+PP 69888 242383 63459 1101.3
+PP 70656 242383 63460 1113.4
+PP 71424 242383 63460 1125.5
+PP 72192 242383 63460 1137.6
+PP 72960 242383 63460 1149.7
+PP 73728 242383 63460 1161.8
+PP 74496 242383 63461 1173.9
+PP 75264 242383 63461 1186.0
+PP 76032 242383 63461 1198.1
+PP 76800 242383 63461 1210.2
+PP 77568 242383 70196 1105.0
+PP 78336 242383 70196 1116.0
+PP 79104 242383 70196 1126.9
+PP 79872 242383 70196 1137.8
+PP 80640 242383 70196 1148.8
+PP 81408 242383 70197 1159.7
+PP 82176 242383 70197 1170.7
+PP 82944 242383 70197 1181.6
+PP 83712 242383 70197 1192.5
+PP 84480 242383 70197 1203.5
+PP 85248 242383 77024 1106.8
+PP 86016 242383 77025 1116.7
+PP 86784 242383 77025 1126.7
+PP 87552 242383 77025 1136.7
+PP 88320 242383 77025 1146.6
+PP 89088 242383 77025 1156.6
+PP 89856 242383 77026 1166.6
+PP 90624 242383 77026 1176.5
+PP 91392 242383 77026 1186.5
+PP 92160 242383 77026 1196.5
+PP 92928 242383 84138 1104.5
+PP 93696 242383 84138 1113.6
+PP 94464 242383 84139 1122.7
+PP 95232 242383 84139 1131.8
+PP 96000 242383 84139 1141.0
+PP 96768 242383 84139 1150.1
+PP 97536 242383 84139 1159.2
+PP 98304 242383 84140 1168.3
+PP 99072 242383 84140 1177.5
+PP 99840 242383 84140 1186.6
+PP 100608 242383 91255 1102.5
+PP 101376 242383 91255 1110.9
+PP 102144 242383 91256 1119.3
+PP 102912 242383 91256 1127.7
+PP 103680 242383 91256 1136.1
+PP 104448 242383 91256 1144.6
+PP 105216 242383 91256 1153.0
+PP 105984 242383 91257 1161.4
+PP 106752 242383 91257 1169.8
+PP 107520 242383 91257 1178.2
+PP 108288 242383 98364 1100.9
+PP 109056 242383 98364 1108.7
+PP 109824 242383 98364 1116.5
+PP 110592 242383 98365 1124.3
+PP 111360 242383 98365 1132.1
+PP 112128 242383 98365 1139.9
+PP 112896 242383 98365 1147.7
+PP 113664 242383 98365 1155.5
+PP 114432 242383 98366 1163.3
+PP 115200 242383 98366 1171.1
+PP 115968 242383 105598 1098.2
+PP 116736 242383 105598 1105.5
+PP 117504 242383 105598 1112.7
+PP 118272 242383 105599 1120.0
+PP 119040 242383 105599 1127.3
+PP 119808 242383 105599 1134.6
+PP 120576 242383 105599 1141.8
+PP 121344 242383 105599 1149.1
+PP 122112 242383 105600 1156.4
+PP 122880 242383 105600 1163.6
+PP 123648 242383 112814 1096.0
+PP 124416 242383 112815 1102.8
+PP 125184 242383 112815 1109.6
+PP 125952 242383 112815 1116.4
+PP 126720 242383 112815 1123.3
+PP 127488 242383 112815 1130.1
+PP 128256 242383 112816 1136.9
+PP 129024 242383 112816 1143.7
+PP 129792 242383 112816 1150.5
+PP 130560 242383 112816 1157.3
+PP 131328 242383 120178 1092.8
+PP 132096 242383 120178 1099.2
+PP 132864 242383 120179 1105.6
+PP 133632 242383 120179 1111.9
+PP 134400 242383 120179 1118.3
+PP 135168 242383 120179 1124.7
+PP 135936 242383 120179 1131.1
+PP 136704 242383 120180 1137.5
+PP 137472 242383 120180 1143.9
+PP 138240 242383 120180 1150.3
+PP 139008 242383 127743 1088.2
+PP 139776 242383 127743 1094.2
+PP 140544 242383 127743 1100.2
+PP 141312 242383 127744 1106.2
+PP 142080 242383 127744 1112.2
+PP 142848 242383 127744 1118.2
+PP 143616 242383 127744 1124.2
+PP 144384 242383 127744 1130.3
+PP 145152 242383 127745 1136.3
+PP 145920 242383 127745 1142.3
+PP 146688 242383 135201 1085.0
+PP 147456 242383 135201 1090.6
+PP 148224 242383 135201 1096.3
+PP 148992 242383 135201 1102.0
+PP 149760 242383 135202 1107.7
+PP 150528 242383 135202 1113.4
+PP 151296 242383 135202 1119.0
+PP 152064 242383 135202 1124.7
+PP 152832 242383 135203 1130.4
+PP 153600 242383 135203 1136.1
+PP 154368 242383 142782 1081.1
+PP 155136 242383 142782 1086.5
+PP 155904 242383 142783 1091.9
+PP 156672 242383 142783 1097.3
+PP 157440 242383 142783 1102.7
+PP 158208 242383 142783 1108.0
+PP 158976 242383 142783 1113.4
+PP 159744 242383 142784 1118.8
+PP 160512 242383 142784 1124.2
+PP 161280 242383 142784 1129.5
+PP 162048 242383 150420 1077.3
+PP 162816 242383 150420 1082.4
+PP 163584 242383 150420 1087.5
+PP 164352 242383 150420 1092.6
+PP 165120 242383 150421 1097.7
+PP 165888 242383 150421 1102.8
+PP 166656 242383 150421 1107.9
+PP 167424 242383 150422 1113.0
+PP 168192 242383 150422 1118.1
+PP 168960 242383 150422 1123.2
+PP 169728 242383 158165 1073.1
+PP 170496 242383 158165 1078.0
+PP 171264 242383 158165 1082.8
+PP 172032 242383 158165 1087.7
+PP 172800 242383 158166 1092.5
+PP 173568 242383 158166 1097.4
+PP 174336 242383 158166 1102.2
+PP 175104 242383 158166 1107.1
+PP 175872 242383 158166 1111.9
+PP 176640 242383 158167 1116.8
+PP 177408 242383 166032 1068.5
+PP 178176 242383 166033 1073.1
+PP 178944 242383 166033 1077.8
+PP 179712 242383 166033 1082.4
+PP 180480 242383 166033 1087.0
+PP 181248 242383 166033 1091.6
+PP 182016 242383 166034 1096.3
+PP 182784 242383 166034 1100.9
+PP 183552 242383 166034 1105.5
+PP 184320 242383 166034 1110.1
+PP 185088 242383 178361 1037.7
+PP 185856 242383 178361 1042.0
+PP 186624 242383 178361 1046.3
+PP 187392 242383 178361 1050.6
+PP 188160 242383 178361 1054.9
+PP 188928 242383 178362 1059.2
+PP 189696 242383 178362 1063.5
+PP 190464 242383 178362 1067.9
+PP 191232 242383 178362 1072.2
+PP 192000 242383 178362 1076.5
+PP 192768 242383 191026 1009.1
+PP 193536 242383 191026 1013.1
+PP 194304 242383 191026 1017.2
+PP 195072 242383 191026 1021.2
+PP 195840 242383 191026 1025.2
+PP 196608 242383 191027 1029.2
+PP 197376 242383 191027 1033.2
+PP 198144 242383 191027 1037.3
+PP 198912 242383 191027 1041.3
+PP 199680 242383 191028 1045.3
+PP 200448 242383 199327 1005.6
+PP 201216 242383 199327 1009.5
+PP 201984 242383 199327 1013.3
+PP 202752 242383 199327 1017.2
+PP 203520 242383 199327 1021.0
+PP 204288 242383 199328 1024.9
+PP 205056 242383 199328 1028.7
+PP 205824 242383 199328 1032.6
+PP 206592 242383 199329 1036.4
+PP 207360 242383 199329 1040.3
+PP 208128 242383 207730 1001.9
+PP 208896 242383 207731 1005.6
+PP 209664 242383 207731 1009.3
+PP 210432 242383 207731 1013.0
+PP 211200 242383 207731 1016.7
+PP 211968 242383 207731 1020.4
+PP 212736 242383 207732 1024.1
+PP 213504 242383 207732 1027.8
+PP 214272 242383 207732 1031.5
+PP 215040 242383 207732 1035.2
+PP 215808 242383 216360 997.5
+PP 216576 242383 216360 1001.0
+PP 217344 242383 216360 1004.5
+PP 218112 242383 216360 1008.1
+PP 218880 242383 216360 1011.6
+PP 219648 242383 216361 1015.2
+PP 220416 242383 216361 1018.7
+PP 221184 242383 216361 1022.3
+PP 221952 242383 216361 1025.8
+PP 222720 242383 216361 1029.4
+PP 223488 242383 231583 965.0
+PP 224256 242383 231584 968.4
+PP 225024 242383 231584 971.7
+PP 225792 242383 231584 975.0
+PP 226560 242383 231584 978.3
+PP 227328 242383 231584 981.6
+PP 228096 242383 231585 984.9
+PP 228864 242383 231585 988.3
+PP 229632 242383 231585 991.6
+PP 230400 242383 231585 994.9
+PP 231168 242383 247627 933.5
+PP 231936 242383 247627 936.6
+PP 232704 242383 247627 939.7
+PP 233472 242383 247628 942.8
+PP 234240 242383 247628 945.9
+PP 235008 242383 247628 949.0
+PP 235776 242383 247628 952.1
+PP 236544 242383 247628 955.2
+PP 237312 242383 247629 958.3
+PP 238080 242383 247629 961.4
+PP 238848 242383 255517 934.8
+PP 239616 242383 255517 937.8
+PP 240384 242383 255518 940.8
+PP 241152 242383 255518 943.8
+PP 241920 242383 255518 946.8
+PP 242382 242383 255518 948.6
+strata prefill: layer-major (layers 0..40): 242382 tokens in 32 super-chunk(s) of up to 7680 (R in VRAM, 2035 MiB VRAM free before), 263544 expert blobs streamed (549453.6 MB), 6535 resident, 18796 expert groups (0 on the FP16 path, 18796 fused); 255516 ms (host: enqueueing the attention halves 89470, the experts 166034: waiting for the attention halves 88135, the routing tables 621)
+REUSED 0
+DONE 341 242383 256220.2 22873.2 stop 291 307 0 44347 114240 34559 17916 29091.3 242383 0 chunk=768 experts_streamed=263544

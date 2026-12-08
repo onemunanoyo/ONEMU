@@ -1,0 +1,91 @@
+{
+  "schema_version": "mflashkv_parity_v1",
+  "suite": "lossless_256k",
+  "timestamp_utc": "2026-12-08T00:45:00.178029+00:00",
+  "pairs": [
+    {
+      "sample_key": "mrcr_256k_row3",
+      "prompt_tokens": 242383,
+      "ram_tokens": 341,
+      "ssd_tokens": 341,
+      "matched_tokens": 341,
+      "exact_token_parity": true,
+      "first_mismatch_idx": null,
+      "ram_score": 1.0,
+      "ssd_score": 1.0,
+      "ssd_crc_errors": 0,
+      "ssd_kv_stats": {
+        "prefill": {
+          "phase": "prefill",
+          "l2_hit_pct": 90.68,
+          "l2_hits": 5415630,
+          "l2_lookups": 5972430,
+          "ssd_reads": 556800,
+          "rmw_reads": 0,
+          "ssd_writes": 37696,
+          "evictions": 584598,
+          "wprep_hits": 50,
+          "wprep_allocs": 37890,
+          "submit_ms": 4025.83,
+          "wait_ms": 43472.54
+        },
+        "decode": {
+          "phase": "decode",
+          "l2_hit_pct": 75.96,
+          "l2_hits": 154476,
+          "l2_lookups": 203353,
+          "ssd_reads": 48884,
+          "rmw_reads": 7,
+          "ssd_writes": 221,
+          "evictions": 48934,
+          "wprep_hits": 583,
+          "wprep_allocs": 57,
+          "submit_ms": 129.3,
+          "wait_ms": 3313.61
+        }
+      }
+    },
+    {
+      "sample_key": "babilong_qa1_256k_row0",
+      "prompt_tokens": 255190,
+      "ram_tokens": 14,
+      "ssd_tokens": 14,
+      "matched_tokens": 14,
+      "exact_token_parity": true,
+      "first_mismatch_idx": null,
+      "ram_score": 1.0,
+      "ssd_score": 1.0,
+      "ssd_crc_errors": 0,
+      "ssd_kv_stats": {
+        "prefill": {
+          "phase": "prefill",
+          "l2_hit_pct": 90.43,
+          "l2_hits": 5998560,
+          "l2_lookups": 6633360,
+          "ssd_reads": 634800,
+          "rmw_reads": 0,
+          "ssd_writes": 39808,
+          "evictions": 664598,
+          "wprep_hits": 0,
+          "wprep_allocs": 39880,
+          "submit_ms": 21823.48,
+          "wait_ms": 45981.07
+        },
+        "decode": {
+          "phase": "decode",
+          "l2_hit_pct": 58.11,
+          "l2_hits": 11298,
+          "l2_lookups": 19441,
+          "ssd_reads": 8150,
+          "rmw_reads": 7,
+          "ssd_writes": 64,
+          "evictions": 8150,
+          "wprep_hits": 113,
+          "wprep_allocs": 7,
+          "submit_ms": 17.72,
+          "wait_ms": 405.77
+        }
+      }
+    }
+  ]
+}
