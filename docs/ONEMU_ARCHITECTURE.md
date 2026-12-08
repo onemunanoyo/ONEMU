@@ -1,6 +1,6 @@
 # ONEMU Architecture & Technical Design
 
-**ONEMU** (*On-demand NVMe-enabled Memory Unification*) adds a bit-exact, 3-tier KV-cache paging subsystem to [Strata](https://github.com/Niko1221/Strata), enabling 35B MoE models (`Qwen4-35B-A3B`) to run up to **1,048,576 tokens (1M context)** in **K8V4** precision with **MTP speculative decoding** on consumer **8 GB VRAM / 32 GB RAM** PCs.
+**ONEMU** (*On-demand NVMe-enabled Memory Unification*) adds an experimental 3-tier KV-cache paging subsystem to [Strata](https://github.com/Niko1221/Strata). A synthetic Qwen4-35B-A3B K8V4 + MTP run approached 1M input tokens on an 8 GB VRAM / 32 GB RAM PC.
 
 ---
 
@@ -29,9 +29,9 @@
 ```
 
 ### Why the 1M RAM Cliff Happens on Stock Strata
-On a 32 GB RAM machine running a 35B MoE model (`~19.92 GiB` MoE expert arena), requesting `--max-context 1048576` with `--kv-tier ram` pins **7.97 GiB** of K8V4 KV cache plus **~1 GiB** of MTP host backup in RAM. That leaves insufficient RAM for the MoE expert arena (`arena_mib = 0`), forcing MoE weights to spill to disk on every decode step and collapsing throughput from **89.45 tok/s → 3.11 tok/s**.
+In the reported 32 GB RAM configuration, allocating a 1M-context RAM-backed KV cache consumes approximately 7.97 GiB plus ~1 GiB MTP host backup, increasing memory pressure on the MoE expert arena. The benchmark configurations differ and do not establish a controlled throughput ratio.
 
-ONEMU caps pinned KV RAM to a bounded **Host RAM Cache (Tier 2)** (`256–4096 MiB`, auto-sized by default) and pages cold KV superpages out to **NVMe (Tier 3)**, keeping the full 19.92 GiB MoE expert arena resident in RAM.
+ONEMU caps pinned KV RAM to a bounded **Host RAM Cache (Tier 2)** (`256–4096 MiB`, auto-sized by default) and pages cold KV superpages out to **NVMe (Tier 3)**, reducing pinned KV RAM to leave space for the MoE expert arena; actual residency depends on system conditions.
 
 ---
 
@@ -39,22 +39,22 @@ ONEMU caps pinned KV RAM to a bounded **Host RAM Cache (Tier 2)** (`256–4096 M
 
 | Component | Files | Responsibility |
 |---|---|---|
-| **Superpage Pager & Exact-LRU** | `engine/include/strata/core/kv_ssd_tier.hpp`, `engine/src/core/kv_ssd_tier.cpp` | Block-major (AoS) superpage table across all 4 Strata KV formats (`Q4_0`, `K8V4`, `INT8`, `FP16`), global Exact-LRU eviction, QD=32 batched writeback, partial-superpage RMW, transactional prefetch, and optional 64-bit FNV-1a CRC verification. |
+| **Superpage Pager & Exact-LRU** | `engine/include/strata/core/kv_ssd_tier.hpp`, `engine/src/core/kv_ssd_tier.cpp` | Block-major (AoS) superpage table across all 4 Strata KV formats (`Q4_0`, `K8V4`, `INT8`, `FP16`), global Exact-LRU eviction, QD=32 batched writeback, partial-superpage RMW, transactional prefetch, and optional 64-bit FNV-1a checksum verification. |
 | **Unbuffered Direct I/O** | `engine/include/strata/platform/direct_file.hpp`, `engine/src/platform/direct_file.cpp` | Windows Overlapped IOCP (`FILE_FLAG_NO_BUFFERING \| FILE_FLAG_OVERLAPPED`) and POSIX `O_DIRECT` / `pread` / `pwrite`, with exact byte-count enforcement (short-I/O rejection). |
 | **CUDA Engine Integration** | `engine/src/cuda/model_cuda.cpp`, `engine/src/cuda/model_cuda_kv.cu`, `engine/src/cuda/verify.cpp` | Fixed-address UVA pinned staging, `prepare_write_all_layers`, persistent pinned unstage buffers, 1M VRAM/RAM reclamation (+256 MiB RoPE VRAM, +1.0 GiB MTP host backup RAM), and condition-variable `wait_io_idle` wakeup. |
 | **Standalone Verification** | `engine/tests/core/kv_ssd_tier_test.cpp` | 7 CPU + DirectFile NVMe unit test suites (no GPU or model weights required). |
 
 ---
 
-## 3. Exactness & Fault-Safety Guarantees
+## 3. Storage Design & Tested Fault Handling
 
-ONEMU is **zero-approximation** at the KV-storage layer: `--kv-tier ssd` produces the exact same token stream bit-for-bit as `--kv-tier ram`.
+The pager is designed to preserve the existing quantized KV representation without additional quantization. Two greedy public-dataset A/B samples matched generated token IDs; neither this nor unit tests establish universal end-to-end numerical parity.
 
-1. **AoS Superpages (`M = 16` blocks = 64 cells)**: Each superpage aligns cleanly to 4 KiB NVMe sectors across all 4 Strata KV formats (`Q4_0` 36 KiB, `K8V4` 52 KiB, `INT8` 68 KiB, `FP16` 128 KiB), eliminating read/write amplification from scattered SoA planes.
+1. **AoS Superpages (`M = 16` blocks = 64 cells)**: Each superpage aligns cleanly to 4 KiB NVMe sectors across all 4 Strata KV formats (`Q4_0` 36 KiB, `K8V4` 52 KiB, `INT8` 68 KiB, `FP16` 128 KiB), reducing scattered SoA I/O.
 2. **Partial-Superpage Read-Modify-Write (`layer_gen` / `sp_written_gen`)**: Writing new tokens into a partially populated superpage that was previously evicted fetches the existing prefix from NVMe before applying the partial update, while per-layer generation counters allow `O(1)` isolated `reset_layer()`.
-3. **Failure-Safe Completions & Short-I/O Rejection**: Any NVMe read/write failure or short transfer (`bytes_transferred != expected_bytes`) aborts state promotion, preserves dirty/disk flags, and marks the fault explicitly rather than exposing corrupt KV bytes.
+3. **Failure-Safe Completions & Short-I/O Rejection**: The tested NVMe failure and short-transfer paths (`bytes_transferred != expected_bytes`) aborts state promotion, preserves dirty/disk flags, and marks the fault explicitly rather than exposing corrupt KV bytes.
 4. **Transactional Prefetch**: `submit_prefetch()` / `finish_prefetch()` stages into pinned slots atomically and rolls back slot ownership and page-table mappings cleanly on failure.
-5. **Round-Trip FNV-1a Checksums (`STRATA_KV_SSD_VERIFY=1`)**: Computes and verifies a 64-bit FNV-1a CRC on every NVMe write, read, and partial-superpage RMW.
+5. **Round-Trip FNV-1a Checksums (`STRATA_KV_SSD_VERIFY=1`)**: Computes and verifies a 64-bit FNV-1a checksum on every NVMe write, read, and partial-superpage RMW.
 
 ---
 
@@ -68,7 +68,7 @@ ram_cache_mib = clamp(round_down_64(min(budget_mib, full_kv_mib, 4096)), 256, 40
 ```
 
 - `headroom_mib` can be overridden via `STRATA_KV_CACHE_HEADROOM_MIB`.
-- On a 32 GB RAM host with a 19.92 GiB MoE arena, this selects **~576 MiB** at 64K and **~2,176 MiB** at 1M, keeping MoE experts 100% RAM-resident.
+- On a 32 GB RAM host with a 19.92 GiB MoE arena, this selects **~576 MiB** at 64K and **~2,176 MiB** at 1M, as observed in the reported configuration. The minimum cache clamp and changing system memory mean this is not a residency guarantee.
 
 ---
 
@@ -79,7 +79,7 @@ Run locally on Windows (`.\scripts\mflashkv\build_windows.ps1 -UnitTestOnly`) or
 - **Suite 1**: `Q4_0` superpage paging, eviction, and exact readback (120/120).
 - **Suite 2**: `K8V4` SoA→AoS planes, QD=32 eviction, partial-superpage RMW, `prepare_write_all_layers`, isolated `reset_layer` (64/64).
 - **Suite 3**: Deterministic `--kv-cache-mb auto` sizing across 6 RAM/context regimes.
-- **Suites 4–7**: Fault-injection & failure-safe completion, short-I/O rejection on reads/writes, transactional prefetch rollback, and CRC mismatch detection.
+- **Suites 4–7**: Fault-injection & failure-safe completion, short-I/O rejection on reads/writes, transactional prefetch rollback, and checksum mismatch detection.
 
 ---
 
@@ -90,13 +90,13 @@ ONEMU is published as a reference implementation with GitHub Issues disabled; th
 ### High-Impact Performance Opportunities
 1. **Eliminate Quadratic Deep-Prefill NVMe Read Amplification (512K–1M)**:
    - *Observed*: Cold prefill of `994,974` tokens (`openai/mrcr` #108) currently reads `~8.03 TB` from NVMe (`145.7 tok/s`, ~114 min) because `kv_stage_from_host` re-stages full KV history per prefill chunk once active KV exceeds Host RAM Cache.
-   - *Direction*: Double-buffered / chunk-tiled attention or sparse prefill staging across Host RAM Cache windows would cut 1M cold-prefill I/O and wall time dramatically.
+   - *Direction*: Double-buffered / chunk-tiled attention or sparse prefill staging across Host RAM Cache windows could reduce 1M cold-prefill I/O and wall time; not yet measured.
 2. **VRAM Reclamation via FP16/BF16 `idx_pooled` (+~640 MiB VRAM)**:
    - *Observed*: At 1M context on an 8 GB VRAM GPU, only ~60–66 VRAM MoE expert slots remain after weights, K8V4 resident KV, and MTP.
-   - *Direction*: Narrowing `idx_pooled` from FP32 to FP16/BF16 reclaims ~640 MiB of VRAM, directly expanding the VRAM expert cache at 1M context.
+   - *Direction*: Narrowing `idx_pooled` from FP32 to FP16/BF16 could reclaim an estimated ~640 MiB of VRAM, subject to accuracy and performance validation, potentially expanding the VRAM expert cache at 1M context.
 3. **Split Async NVMe Prefetch Overlapping GDN Compute Layers**:
    - *Observed*: `kv_ssd_tier` already implements transactional `submit_prefetch()` / `finish_prefetch()`, but decode currently waits synchronously before each QSA layer.
-   - *Direction*: Issue `submit_prefetch()` for QSA layer `L+1` during Strata's 3-layer GDN compute window to hide Tier 3 NVMe latency behind GPU compute.
+   - *Direction*: Issue `submit_prefetch()` for QSA layer `L+1` during Strata's 3-layer GDN compute window to attempt to overlap Tier 3 NVMe latency with GPU compute.
 4. **Native Linux GPU Validation & `io_uring` Backend**:
    - *Observed*: POSIX `DirectFile` (`O_DIRECT` + `pread`/`pwrite`) passes all 7 unit test suites (`kv_ssd_tier_test`) on Linux CI, but has not been benchmarked on native Linux CUDA hardware.
    - *Direction*: Benchmark on Linux CUDA GPUs and optionally add an `io_uring` async path matching Windows IOCP QD=32 concurrency.

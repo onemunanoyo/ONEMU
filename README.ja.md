@@ -2,7 +2,7 @@
 
 [English (README.md)](README.md) | **日本語**
 
-**[Strata](https://github.com/Niko1221/Strata) 上に構築したビット完全一致・3階層 NVMe KV キャッシュ（`VRAM (Tier 1) -> Host RAM Cache (Tier 2) -> NVMe (Tier 3)`）。8 GB VRAM GPU ＋ 32 GB RAM の一般的なコンシューマ PC で、35B MoE（`Qwen4-35B-A3B`）を K8V4 高精度 KV キャッシュ＋ MTP 投機デコード有効のまま最大 1M コンテキスト（`ctx=1,048,576`）で動作させます。** *(旧称 `Jimoto-no-MFlashKV`)*
+**[Strata](https://github.com/Niko1221/Strata) 上に構築した実験的な3階層 NVMe KV キャッシュ（VRAM → Host RAM Cache → NVMe）。RTX 5060（8 GB VRAM）＋32 GB RAM で、35B MoE（Qwen4-35B-A3B、K8V4＋MTP）の約1Mトークンの合成実験を完走しました。** *(旧称 `Jimoto-no-MFlashKV`)*
 
 [アーキテクチャ](docs/ONEMU_ARCHITECTURE.md) · [詳細ベンチマーク](docs/BENCHMARKS.md) · [外部監査レポート](bench/mflashkv_audit/AUDIT_REPORT.md) · [クイックスタート](#クイックスタートwindows--cuda) · [コントリビュート方針](.github/CONTRIBUTING.md)
 
@@ -13,9 +13,9 @@
 
 ## ONEMU が解決する課題
 
-32 GB RAM 環境で 35B MoE モデル（MoE エキスパート領域 `19.92 GiB`）を動かす場合、通常の Strata で `--max-context 1048576`（1M）を指定すると、K8V4 KV キャッシュ **7.97 GiB** ＋ MTP ホストバックアップ **約 1 GiB** が RAM にピン留めされます。その結果、MoE エキスパート領域が RAM に入り切らずディスクへ溢れ、デコード速度が **89.45 → 3.11 tok/s** まで崩壊します。
+32 GB RAM の報告構成では、1M コンテキストの RAM バックエンドが K8V4 KV 約7.97 GiB＋MTP ホストバックアップ約1 GiBを確保し、MoE領域（19.92 GiB）のメモリ圧迫が生じました。これは同条件での1Mスループット比較ではありません。
 
-**ONEMU** は、**VRAM (Tier 1)**・容量制限付き **Host RAM Cache (Tier 2, Exact-LRU)**・**非バッファ DirectFile NVMe (Tier 3)** を、近似なしの Block-Major（AoS）スーパーページで統合管理します。MoE エキスパートを 100% RAM 常駐のまま維持しつつ、`--kv-tier ram` と **100% ビット完全一致** な出力を実現します。
+**ONEMU** は VRAM・容量制限付き Host RAM Cache（Exact-LRU）・非バッファ DirectFile NVMe を統合します。既存の量子化済みKVバイトを追加量子化せず保存する設計です。公開データセット2件のgreedy A/B試験で生成トークンIDが一致しましたが、一般的な出力・数値一致を保証するものではありません。
 
 ### 主な実測ハイライト
 
@@ -23,10 +23,10 @@
 
 | ベンチマーク | 結果 | 補足 |
 |---|---|---|
-| **262K ビット完全一致証明**（`openai/mrcr` 242K & `RMT-team/babilong` 255K、4倍強制 NVMe 溢れ） | **100% BIT-EXACT**（`341/341`・`14/14` tok）、**CRCエラー 0** | MRCR 242K では RAM 版より SSD 版が **+21.3% 高速**（`18.09` vs `14.91 tok/s`） |
-| **262K 実用評価（5-Seed ＋ 4ターン連続会話）**（`openai/mrcr` 242K, MTP ON） | **`pass@5 = 5/5`（`1.0000`）**、中央値 **54.56 tok/s** | マルチターン再開 TTFT `約1.5秒`、全ターン PASS |
-| **1M 連続スケーリング（`--kv-cache-mb auto`）**（`1,048,000` tok / `8.12 GiB` KV） | 1M 時点で **19.82 tok/s**（Stock 1M@64tok の **6.4倍**） | 0 → 1,048,128 tok まで OOM・エラー 0件 |
-| **~1M 公開データセット完走**（`openai/mrcr` #108, `994,974` tok, 5-Seed 再開） | 中央値 **12.13 tok/s**（`<0.4秒` 再開）、**OOM/クラッシュ 0** | 10文字接頭辞・タイトル・冒頭再現を確認（詳細は監査レポート参照） |
+| **約256K 出力一致試験**（MRCR 242K・BABILong 255K、強制NVMe退避） | 生成トークンID一致（341/341・14/14）、報告されたチェックサムエラー0 | 2サンプルのみ。RAM/SSD decode: 14.91/18.09、13.83/9.04 tok/s |
+| **242K MRCR**（1サンプル・5 seed・MTP ON） | 設定された採点基準で5/5、decode中央値54.56 tok/s | 再開3ターンはスクリプト上の判定を通過、TTFT約1.5秒 |
+| **約1M 合成スケーリング**（入力1,048,000 tok） | decode 19.82 tok/s | 合計1,048,128 tokまで報告上OOM・エラーなし。品質評価ではない |
+| **約1M MRCR**（1サンプル・994,974 tok、cold prefill 1回＋再開4回） | decode中央値12.13 tok/s、採点基準0/5、スコア中央値0.0798 | cold prefill約114分、論理NVMe読み出し約8.03 TB、報告上OOM/クラッシュなし |
 
 > 全スケーリング表・RAM Cache 容量スイープは **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**、36ランすべての JSON・サニタイズ済み生ログ・SHA-256 ハッシュは **[`bench/mflashkv_audit/AUDIT_REPORT.md`](bench/mflashkv_audit/AUDIT_REPORT.md)** を参照してください。
 
@@ -50,8 +50,8 @@
 +-------------------------------------------------------------------+
 ```
 
-- **近似ゼロの完全一致ページング**: Partial-Superpage Read-Modify-Write（`layer_gen`）、障害安全完了・Short-I/O 拒否、Transactional Prefetch、および任意有効化できる 64-bit FNV-1a CRC 検証（`STRATA_KV_SSD_VERIFY=1`）。
-- **自動 RAM 予算計算**: `--kv-cache-mb auto` が空き RAM と MoE 領域から Host RAM Cache 容量を自動決定し、MoE エキスパートのディスク溢れを防ぎます。
+- **KVバイトを保持するページング設計**: Partial-Superpage Read-Modify-Write（`layer_gen`）、障害安全完了・Short-I/O 拒否、Transactional Prefetch、および任意有効化できる 64-bit FNV-1a checksum 検証（`STRATA_KV_SSD_VERIFY=1`）。
+- **自動 RAM 予算計算**: `--kv-cache-mb auto` が空き RAM と MoE 領域から Host RAM Cache 容量を自動決定し、MoE領域のメモリ確保を支援しますが、RAM常駐を保証しません。
 - **単体検証スイート**: GPU やモデル不要で実行できる 7 つの CPU + NVMe テストスイート（`kv_ssd_tier_test`）が Windows (MSVC/IOCP) および Linux (GCC/`O_DIRECT`) CI で自動実行されます。
 
 技術詳細（AoS レイアウト・RMW・自動計算式・Suites 1–7）は **[`docs/ONEMU_ARCHITECTURE.md`](docs/ONEMU_ARCHITECTURE.md)**（英語）を参照してください。
@@ -113,7 +113,7 @@ python .\terminal\tools\qwen4_mtp_rt.py `
 | `--kv-tier ram\|ssd` | `ram` | `--kv-resident` 有効時の KV バッキングストア（`ssd` で Host RAM Cache + DirectFile NVMe を有効化）。 |
 | `--kv-cache-mb N\|auto` | `auto` | Host RAM Cache (Tier 2) のピン留め容量 (MiB)。`auto` は `[256..4096]` MiB で自動決定。 |
 | `--kv-ssd-path PATH` | OS 一時ファイル | 非バッファ NVMe バッキングファイルのパス（有効な QSA 層数 × コンテキスト長で動的確保）。 |
-| `STRATA_KV_SSD_VERIFY=1` | `0` | NVMe の全書き込み・読み込み・RMW ラウンドトリップで 64-bit FNV-1a CRC 検証を有効化。 |
+| `STRATA_KV_SSD_VERIFY=1` | `0` | NVMe の全書き込み・読み込み・RMW ラウンドトリップで 64-bit FNV-1a checksum 検証を有効化。 |
 | `STRATA_KV_CACHE_HEADROOM_MIB` | `3072` | `--kv-cache-mb auto` が確保する Host RAM 安全マージン (MiB)。 |
 
 ---
@@ -122,7 +122,7 @@ python .\terminal\tools\qwen4_mtp_rt.py `
 
 | ドキュメント | 内容 |
 |---|---|
-| [`docs/ONEMU_ARCHITECTURE.md`](docs/ONEMU_ARCHITECTURE.md) | 3階層設計、AoS スーパーページ、障害安全・CRC、自動容量計算式、単体テスト Suites 1–7（英語） |
+| [`docs/ONEMU_ARCHITECTURE.md`](docs/ONEMU_ARCHITECTURE.md) | 3階層設計、AoS スーパーページ、障害安全・チェックサム、自動容量計算式、単体テスト Suites 1–7（英語） |
 | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | 公開・合成ベンチマーク全表、RAM Cache 容量スイープ、再現コマンド（英語） |
 | [`bench/mflashkv_audit/AUDIT_REPORT.md`](bench/mflashkv_audit/AUDIT_REPORT.md) | 固定 HF リビジョン・JSON・サニタイズ済み生ログ付きの自動生成 36ラン監査レポート（英語） |
 | [`docs/STRATA_UPSTREAM_README.md`](docs/STRATA_UPSTREAM_README.md) | 上流 Strata のオリジナル README |
@@ -135,7 +135,7 @@ python .\terminal\tools\qwen4_mtp_rt.py `
 - **主要検証環境**: Windows 11 + CUDA 13.0+（`sm_120`）で E2E 実機検証済み。POSIX `O_DIRECT` は Linux CI 単体テスト（`kv_ssd_tier_test`）を通過しており、Linux 実機 GPU 検証は未実施です。
 - **超長文プリフィル（512K–1M）**: 現行プリフィルはチャンクごとに KV 履歴を再ステージングするため、Host RAM Cache 超過後は計算時間が増加します。
 - **NTFS 初回 VDL ゼロ埋め**: Windows NTFS 上で新規作成した 8 GiB `.kv` ファイルへの初回書き込み時のみ VDL 初期化が発生します（2回目以降は NVMe 本来の速度で動作）。
-- **1M 領域のモデル外挿限界**: 262K 公開評価は 100% ビット完全一致・`pass@5 = 5/5` です。~1M（`YaRN 4×`）ではストレージ層・再開機能はゼロエラーで完走しますが、長文逐語再現精度は 262K ネイティブ学習済みベースモデル側の外挿限界に依存します。
+- **1M の品質・プリフィル制約**: 約1MのMRCRは設定された採点基準で0/5。YaRN・モデル挙動・ページングの影響は独立に切り分けていません。cold prefillは約114分。1MでのRAM/SSD出力一致や4 GB GPUでの動作は未検証です。
 - **さらなる高速化・最適化ポイント**: 1M プリフィル I/O 削減、FP16/BF16 化による VRAM +640 MiB 確保、GDN 層裏での非同期プリフェッチ、Linux `io_uring` 対応、および上流 Strata 由来のハードニング事項は [`docs/ONEMU_ARCHITECTURE.md`](docs/ONEMU_ARCHITECTURE.md#6-open-optimization--hardening-opportunities-for-forks--upstream) に整理しています。ご自由に引き継いで最適化してください！
 
 ---
