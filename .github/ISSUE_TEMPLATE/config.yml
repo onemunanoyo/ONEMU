@@ -1,5 +1,11 @@
 blank_issues_enabled: true
 contact_links:
-  - name: Troubleshooting and known issues
-    url: https://github.com/Niko1221/Strata/blob/main/docs/TROUBLESHOOTING.md
+  - name: ONEMU Architecture & Design
+    url: https://github.com/onemunanoyo/ONEMU/blob/main/docs/ONEMU_ARCHITECTURE.md
+    about: 3-tier VRAM -> Host RAM Cache -> NVMe KV paging architecture, CLI flags, and verification suites.
+  - name: Externally Auditable Benchmarks
+    url: https://github.com/onemunanoyo/ONEMU/blob/main/bench/mflashkv_audit/AUDIT_REPORT.md
+    about: Reproducible public-dataset (MRCR & BABILong) audit results, JSON artifacts, and sanitized logs.
+  - name: Upstream Strata Troubleshooting
+    url: https://github.com/onemunanoyo/ONEMU/blob/main/docs/TROUBLESHOOTING.md
     about: Symptom-to-fix table for crashes, out of memory, hangs, and port problems.

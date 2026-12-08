@@ -1,5 +1,33 @@
 # AGENTS.md
 
+## ONEMU (On-demand NVMe-enabled Memory Unification)
+
+This repository is **ONEMU** (`onemunanoyo/ONEMU`), a CUDA + 3-tier NVMe KV cache extension built on top of [Strata](https://github.com/Niko1221/Strata).
+
+### Key ONEMU Paths & Scope
+- **3-tier KV Pager (`VRAM (Tier 1) -> Host RAM Cache (Tier 2) -> NVMe (Tier 3)`)**:
+  - `engine/include/strata/core/kv_ssd_tier.hpp`, `engine/src/core/kv_ssd_tier.cpp`
+  - `engine/include/strata/platform/direct_file.hpp`, `engine/src/platform/direct_file.cpp`
+  - `engine/src/cuda/model_cuda.cpp`, `engine/src/cuda/model_cuda_kv.cu`, `engine/src/cuda/verify.cpp`
+- **Unit Tests (Suites 1–7, CPU + DirectFile NVMe)**: `engine/tests/core/kv_ssd_tier_test.cpp`
+- **Build, Launch & Audit Scripts**: `scripts/mflashkv/` (`build_windows.ps1`, `run_1m_k8v4.ps1`, `test_parity.py`, `bench_1m_curve.py`, `bench_public_audit.py`, `summarize_audit.py`)
+- **Externally Auditable Public Benchmarks**: `bench/mflashkv_audit/` (`AUDIT_REPORT.md`, `runs/*.json`, sanitized `logs/*.log`)
+- **ONEMU Docs**: [docs/ONEMU_ARCHITECTURE.md](docs/ONEMU_ARCHITECTURE.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md)
+
+### Working Rules for ONEMU Changes
+1. **Terminology**: Use `VRAM (Tier 1) -> Host RAM Cache (Tier 2) -> NVMe (Tier 3)` and `RAM Cache` / `RAM Hit` in docs and reports. Keep CLI flags (`--kv-tier`, `--kv-cache-mb`, `--kv-ssd-path`, `STRATA_KV_SSD_VERIFY`) backward compatible.
+2. **Automatic CI Scope**: Automatic CI runs CUDA 13.0 build (`.github/workflows/backends.yml`), Windows/Linux `kv_ssd_tier_test` (`.github/workflows/check.yml`), and PR title prefix check (`.github/workflows/title-area.yml`).
+3. **SHA-256 Git Repo**: This repository uses Git SHA-256 object format; CI workflows use `GIT_DEFAULT_HASH: sha256` and `actions/checkout@v7`.
+4. **Sanitization**: Never commit local Windows paths, usernames, hostnames, or GUIDs in benchmark artifacts or logs.
+5. **Local Checks**:
+   - Windows unit tests: `.\scripts\mflashkv\build_windows.ps1 -UnitTestOnly`
+   - Windows CUDA + unit tests: `.\scripts\mflashkv\build_windows.ps1 -RunUnitTest`
+   - Parity verification: `python .\scripts\mflashkv\test_parity.py --modes k8v4 q4_0 --l2-mb 32 --verify-crc ...`
+
+---
+
+## Upstream Strata Notes (Inherited)
+
 Version 0.2.28, engine 0.1.74. The public model families are
 Qwen3.8-Flash-Next and Qwen3.6-35B-A3B. Read **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and
 source-backed claims. Articles and videos should use **[docs/MEDIA_KIT.md](docs/MEDIA_KIT.md)**.
