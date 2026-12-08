@@ -2,7 +2,7 @@
 
 **English** | [日本語 (README.ja.md)](README.ja.md)
 
-**Experimental 3-tier NVMe KV cache (`VRAM (Tier 1) -> Host RAM Cache (Tier 2) -> NVMe (Tier 3)`) built on [Strata](https://github.com/Niko1221/Strata). A 35B MoE (`Qwen4-35B-A3B`) was exercised with K8V4 + MTP at up to 1M configured context (`ctx=1,048,576`) on an 8 GB VRAM GPU.** *(Formerly `Jimoto-no-MFlashKV`.)*
+**Experimental three-tier NVMe KV cache (`VRAM -> Host RAM Cache -> NVMe`) built on [Strata](https://github.com/Niko1221/Strata). A Qwen4-35B-A3B K8V4 + MTP configuration completed a synthetic run near 1M tokens on an RTX 5060 (8 GB VRAM) with 32 GB RAM.** *(Formerly `Jimoto-no-MFlashKV`.)*
 
 [Architecture](docs/ONEMU_ARCHITECTURE.md) · [Full Benchmarks](docs/BENCHMARKS.md) · [Public Audit Report](bench/mflashkv_audit/AUDIT_REPORT.md) · [Quick Start](#quick-start-windows--cuda) · [Contributing](.github/CONTRIBUTING.md)
 
@@ -13,9 +13,9 @@
 
 ## Why ONEMU?
 
-In the recorded 32 GB RAM configuration, increasing the RAM-backed context allocation from 262K to 1M left insufficient RAM for the 19.92 GiB MoE expert arena. See the synthetic configuration measurements in the benchmark document; these are not a matched 1M throughput comparison.
+In the reported 32 GB RAM test configuration, allocating a 1M-context K8V4 KV cache with RAM backing consumed about 7.97 GiB plus ~1 GiB of MTP host backup. This increased memory pressure on the 19.92 GiB MoE arena. See the benchmark configurations; these observations are not a matched 1M throughput comparison.
 
-ONEMU unifies **VRAM (Tier 1)**, a bounded **Host RAM Cache (Tier 2, Exact-LRU)**, and **unbuffered DirectFile NVMe (Tier 3)** using Block-Major (AoS) superpages without additional KV quantization in the paging layer. The design aims to leave RAM available for MoE experts; two greedy A/B samples produced identical generated token IDs.
+ONEMU uses VRAM, a bounded Host RAM Cache (Exact-LRU), and unbuffered DirectFile NVMe backing. The pager is designed to preserve already-quantized KV bytes without additional quantization. Two greedy public-dataset A/B runs showed identical generated token IDs; this does not establish universal output or numerical parity.
 
 ### Key Results at a Glance
 
@@ -23,12 +23,10 @@ ONEMU unifies **VRAM (Tier 1)**, a bounded **Host RAM Cache (Tier 2, Exact-LRU)*
 
 | Benchmark | Result | Details |
 |---|---|---|
-| **~256K generated-token A/B** (`openai/mrcr` 242K & `RMT-team/babilong` 255K, 4× forced NVMe overflow) | Identical generated token IDs (`341/341` & `14/14`), 0 reported checksum errors | RAM/SSD decode: 14.91/18.09 and 13.83/9.04 tok/s respectively; not a wall-time speedup |
-| **242K single-sample evaluation** (`openai/mrcr`, MTP ON) | Local score criterion met by 5/5 seeds; 54.56 tok/s median decode | Follow-up resume TTFT ~1.5 s; heuristic follow-up grades |
-| **1M synthetic scaling** (`--kv-cache-mb auto`, `1,048,000` tok, `8.12 GiB` KV) | 19.82 tok/s decode at 1M | One recorded continuous run reached 1,048,128 tok without reported errors or OOM |
-| **~1M public-sample capacity test** (`openai/mrcr` #108, `994,974` tok) | 12.13 tok/s median decode; 0/5 met score criterion | One cold prefill, four cached resumes; no reported OOM/crashes |
-
-> **1M is a capacity demonstration, not a quality or latency claim.** On the single MRCR ~1M sample, one cold prefill took about 114 minutes with ~8.03 TB of logical NVMe reads; the remaining four seeds reused the prompt cache. None of the five runs met the recorded 0.85 score threshold (median 0.0798). There is no matched RAM-only ~1M quality baseline; the cause of the accuracy loss has not been isolated. Native Linux GPU and 4 GB VRAM operation are unverified.
+| **~256K output parity** (`openai/mrcr` 242K & `RMT-team/babilong` 255K, forced NVMe overflow) | Identical generated token IDs (`341/341` and `14/14`), zero reported checksum errors | Two samples only; RAM / SSD decode 14.91 / 18.09 and 13.83 / 9.04 tok/s, respectively |
+| **242K MRCR** (one sample, five seeds, MTP ON) | 5/5 runs passed the configured grader; 54.56 tok/s median decode | Three resumed turns met the script's checks; TTFT ~1.5 s |
+| **Synthetic ~1M scaling** (`1,048,000` input tokens) | 19.82 tok/s decode | No reported OOM or errors through 1,048,128 total tokens; not a quality benchmark |
+| **~1M MRCR** (one sample, 994,974 input tokens, one cold prefill + four resumed runs) | 12.13 tok/s median decode; 0/5 passed; median score 0.0798 | Cold prefill ~114 min; ~8.03 TB logical NVMe reads; no reported OOM/crashes |
 
 > See **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** for full scaling curves and RAM-cache sweeps, and **[`bench/mflashkv_audit/AUDIT_REPORT.md`](bench/mflashkv_audit/AUDIT_REPORT.md)** for all 36 externally auditable JSON runs and sanitized raw logs.
 
@@ -52,8 +50,8 @@ ONEMU unifies **VRAM (Tier 1)**, a bounded **Host RAM Cache (Tier 2, Exact-LRU)*
 +-------------------------------------------------------------------+
 ```
 
-- **Zero-approximation paging**: Exact partial-superpage Read-Modify-Write (`layer_gen`), failure-safe I/O completions, short-I/O rejection, transactional prefetch, and optional FNV-1a checksum (`STRATA_KV_SSD_VERIFY=1`).
-- **Automatic RAM budgeting**: `--kv-cache-mb auto` attempts to reserve RAM headroom for MoE experts; residency is not guaranteed.
+- **Byte-preserving paging design**: Exact partial-superpage Read-Modify-Write (`layer_gen`), failure-safe I/O completions, short-I/O rejection, transactional prefetch, and optional FNV-1a checksum (`STRATA_KV_SSD_VERIFY=1`).
+- **Automatic RAM budgeting**: `--kv-cache-mb auto` uses available RAM and a headroom estimate to size the cache; residency is not guaranteed.
 - **Standalone verification**: 7 CPU + NVMe unit test suites (`kv_ssd_tier_test`) run in CI on Windows (MSVC/IOCP) and Linux (GCC/`O_DIRECT`) without needing a GPU or model weights.
 
 Read the full technical walkthrough in **[`docs/ONEMU_ARCHITECTURE.md`](docs/ONEMU_ARCHITECTURE.md)**.
@@ -137,7 +135,7 @@ python .\terminal\tools\qwen4_mtp_rt.py `
 - **Primary target**: Verified end-to-end on Windows 11 + CUDA 13.0+ (`sm_120`). POSIX `O_DIRECT` passes Linux CI unit tests (`kv_ssd_tier_test`) and awaits native Linux GPU hardware testing.
 - **Deep prefill (512K–1M)**: Prefill currently re-stages KV history per chunk; double-buffered/sparse prefill staging is planned.
 - **First-run NTFS VDL warm-up**: On Windows NTFS, the first write pass to a newly created 8 GiB `.kv` file triggers NTFS VDL zero-fill once; subsequent runs on the same file run at full NVMe speed.
-- **Quality limits**: generated-token agreement has been observed only in two ~256K greedy A/B samples. ~1M quality is not established; see the audit report.
+- **1M quality and prefill limitations**: The ~1M MRCR sample scored 0/5 at the configured threshold. The cause of the quality loss was not isolated (YaRN, model behavior, and paging have not been controlled independently at this length). Cold prefill took ~114 min. No 1M RAM/SSD output parity or 4 GB GPU result is claimed.
 - **Want to optimize ONEMU further?** See the concrete roadmap & known opportunities in [`docs/ONEMU_ARCHITECTURE.md`](docs/ONEMU_ARCHITECTURE.md#6-open-optimization--hardening-opportunities-for-forks--upstream) (quadratic 1M prefill I/O, +640 MiB VRAM reclamation, GDN-overlapped async prefetch, Linux `io_uring`, and inherited Strata hardening notes).
 
 ---
