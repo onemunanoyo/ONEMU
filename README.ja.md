@@ -7,7 +7,7 @@
 [アーキテクチャ](docs/ONEMU_ARCHITECTURE.md) · [詳細ベンチマーク](docs/BENCHMARKS.md) · [外部監査レポート](bench/mflashkv_audit/AUDIT_REPORT.md) · [クイックスタート](#クイックスタートwindows--cuda) · [コントリビュート方針](.github/CONTRIBUTING.md)
 
 > [!NOTE]
-> **リファレンス実装・保守保証なし:** 本リポジトリは個人の実験・リファレンス実装として MIT ライセンスのもと **現状有姿（as-is）** で公開しています。継続的なメンテナンス、環境サポート、Issue / PR への返信・対応は保証しません（気が向いた範囲でのベストエフォートです）。**フォーク、独自改良、上流 Strata や他エンジンへの自由な取り込みは大歓迎です！**
+> **リファレンス実装・保守保証なし:** 本リポジトリは個人の実験・リファレンス実装として MIT ライセンスのもと **現状有姿（as-is）** で公開しています。GitHub Issues は意図的に無効化しており、継続的なメンテナンスやサポートは保証しません。**フォーク、独自改良、上流 Strata や他エンジンへの自由な取り込みは大歓迎です！** すでに判明している高速化・改善ポイントは **[今後の最適化・改善課題一覧（英語）](docs/ONEMU_ARCHITECTURE.md#6-open-optimization--hardening-opportunities-for-forks--upstream)** にまとめてあります。
 
 ---
 
@@ -134,6 +134,7 @@ python .\terminal\tools\qwen4_mtp_rt.py `
 - **超長文プリフィル（512K–1M）**: 現行プリフィルはチャンクごとに KV 履歴を再ステージングするため、Host RAM Cache 超過後は計算時間が増加します。
 - **NTFS 初回 VDL ゼロ埋め**: Windows NTFS 上で新規作成した 8 GiB `.kv` ファイルへの初回書き込み時のみ VDL 初期化が発生します（2回目以降は NVMe 本来の速度で動作）。
 - **1M 領域のモデル外挿限界**: 262K 公開評価は 100% ビット完全一致・`pass@5 = 5/5` です。~1M（`YaRN 4×`）ではストレージ層・再開機能はゼロエラーで完走しますが、長文逐語再現精度は 262K ネイティブ学習済みベースモデル側の外挿限界に依存します。
+- **さらなる高速化・最適化ポイント**: 1M プリフィル I/O 削減、FP16/BF16 化による VRAM +640 MiB 確保、GDN 層裏での非同期プリフェッチ、Linux `io_uring` 対応、および上流 Strata 由来のハードニング事項は [`docs/ONEMU_ARCHITECTURE.md`](docs/ONEMU_ARCHITECTURE.md#6-open-optimization--hardening-opportunities-for-forks--upstream) に整理しています。ご自由に引き継いで最適化してください！
 
 ---
 

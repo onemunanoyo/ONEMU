@@ -7,7 +7,7 @@
 [Architecture](docs/ONEMU_ARCHITECTURE.md) · [Full Benchmarks](docs/BENCHMARKS.md) · [Public Audit Report](bench/mflashkv_audit/AUDIT_REPORT.md) · [Quick Start](#quick-start-windows--cuda) · [Contributing](.github/CONTRIBUTING.md)
 
 > [!NOTE]
-> **Reference Implementation / No Maintenance Guarantee:** ONEMU is published as a personal experimental & reference implementation **as-is** under the MIT License. Ongoing maintenance, user support, and responses to issues or pull requests are **not guaranteed** (best-effort only). Forks, derivative projects, and upstream adoption (including into Strata or other engines) are warmly welcomed!
+> **Reference Implementation / No Maintenance Guarantee:** ONEMU is published as a personal experimental & reference implementation **as-is** under the MIT License. GitHub Issues are intentionally disabled and ongoing maintenance or support is **not guaranteed**. Forks, derivative projects, and upstream adoption (including into Strata or other engines) are warmly welcomed — see **[Open Optimization & Hardening Opportunities](docs/ONEMU_ARCHITECTURE.md#6-open-optimization--hardening-opportunities-for-forks--upstream)** for known next wins!
 
 ---
 
@@ -134,6 +134,7 @@ python .\terminal\tools\qwen4_mtp_rt.py `
 - **Deep prefill (512K–1M)**: Prefill currently re-stages KV history per chunk; double-buffered/sparse prefill staging is planned.
 - **First-run NTFS VDL warm-up**: On Windows NTFS, the first write pass to a newly created 8 GiB `.kv` file triggers NTFS VDL zero-fill once; subsequent runs on the same file run at full NVMe speed.
 - **1M model extrapolation**: 262K public evaluation is 100% bit-exact (`pass@5 = 5/5`); at ~1M (`YaRN 4×`), storage and resume run with zero errors while long-output verbatim accuracy reflects the 262K-native base model's extrapolation limit.
+- **Want to optimize ONEMU further?** See the concrete roadmap & known opportunities in [`docs/ONEMU_ARCHITECTURE.md`](docs/ONEMU_ARCHITECTURE.md#6-open-optimization--hardening-opportunities-for-forks--upstream) (quadratic 1M prefill I/O, +640 MiB VRAM reclamation, GDN-overlapped async prefetch, Linux `io_uring`, and inherited Strata hardening notes).
 
 ---
 

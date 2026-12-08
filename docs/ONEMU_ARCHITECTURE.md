@@ -80,3 +80,30 @@ Run locally on Windows (`.\scripts\mflashkv\build_windows.ps1 -UnitTestOnly`) or
 - **Suite 2**: `K8V4` SoA→AoS planes, QD=32 eviction, partial-superpage RMW, `prepare_write_all_layers`, isolated `reset_layer` (64/64).
 - **Suite 3**: Deterministic `--kv-cache-mb auto` sizing across 6 RAM/context regimes.
 - **Suites 4–7**: Fault-injection & failure-safe completion, short-I/O rejection on reads/writes, transactional prefetch rollback, and CRC mismatch detection.
+
+---
+
+## 6. Open Optimization & Hardening Opportunities (For Forks & Upstream)
+
+ONEMU is published as a reference implementation with GitHub Issues disabled; the high-impact engineering opportunities already identified during development and benchmarking are documented here for anyone forking ONEMU or upstreaming pieces into Strata:
+
+### High-Impact Performance Opportunities
+1. **Eliminate Quadratic Deep-Prefill NVMe Read Amplification (512K–1M)**:
+   - *Observed*: Cold prefill of `994,974` tokens (`openai/mrcr` #108) currently reads `~8.03 TB` from NVMe (`145.7 tok/s`, ~114 min) because `kv_stage_from_host` re-stages full KV history per prefill chunk once active KV exceeds Host RAM Cache.
+   - *Direction*: Double-buffered / chunk-tiled attention or sparse prefill staging across Host RAM Cache windows would cut 1M cold-prefill I/O and wall time dramatically.
+2. **VRAM Reclamation via FP16/BF16 `idx_pooled` (+~640 MiB VRAM)**:
+   - *Observed*: At 1M context on an 8 GB VRAM GPU, only ~60–66 VRAM MoE expert slots remain after weights, K8V4 resident KV, and MTP.
+   - *Direction*: Narrowing `idx_pooled` from FP32 to FP16/BF16 reclaims ~640 MiB of VRAM, directly expanding the VRAM expert cache at 1M context.
+3. **Split Async NVMe Prefetch Overlapping GDN Compute Layers**:
+   - *Observed*: `kv_ssd_tier` already implements transactional `submit_prefetch()` / `finish_prefetch()`, but decode currently waits synchronously before each QSA layer.
+   - *Direction*: Issue `submit_prefetch()` for QSA layer `L+1` during Strata's 3-layer GDN compute window to hide Tier 3 NVMe latency behind GPU compute.
+4. **Native Linux GPU Validation & `io_uring` Backend**:
+   - *Observed*: POSIX `DirectFile` (`O_DIRECT` + `pread`/`pwrite`) passes all 7 unit test suites (`kv_ssd_tier_test`) on Linux CI, but has not been benchmarked on native Linux CUDA hardware.
+   - *Direction*: Benchmark on Linux CUDA GPUs and optionally add an `io_uring` async path matching Windows IOCP QD=32 concurrency.
+
+### Inherited Upstream Strata Hardening Notes
+For production deployments exposing the inherited Strata HTTP/desktop server beyond localhost, three upstream Strata hardening items were noted during audit (outside ONEMU's KV-tier scope):
+1. **Management listener trust boundary** (`app/host` GUI): enforce the management listener trust boundary independently of inference sharing.
+2. **GGUF metadata bounds validation** (`engine`): validate GGUF metadata counts/dimensions before allocating buffers or calculating file offsets on untrusted model files.
+3. **Inference request admission control** (`app/host` / server): bound pending inference queue depth to prevent unbounded memory growth under bursty clients.
+
