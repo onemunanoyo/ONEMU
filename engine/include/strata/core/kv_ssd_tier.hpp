@@ -30,6 +30,14 @@ struct KvSsdConfig {
     // Production passes kv_host_alloc / cudaHostFree; unit tests default to DirectFile::alloc_aligned.
     void* (*alloc_pinned)(size_t bytes) = nullptr;
     void  (*free_pinned)(void* p) = nullptr;
+    // Enable FNV-1a round-trip CRC verification on NVMe writes/reads/RMW (also enabled by STRATA_KV_SSD_VERIFY=1).
+    bool verify_crc = false;
+    // Optional deterministic fault-injection hooks for unit tests (nullptr in production).
+    bool (*fault_on_submit)(void* ctx, bool is_write, int layer, int32_t sp_id) = nullptr;
+    void (*fault_on_completion)(void* ctx, bool is_write, int layer, int32_t slot_id, uint32_t* bytes, bool* ok) = nullptr;
+    bool (*fault_on_wait_empty)(void* ctx) = nullptr;
+    bool (*fault_on_cancel_timeout)(void* ctx) = nullptr;
+    void* fault_ctx = nullptr;
 };
 
 struct KvSsdStats {
@@ -99,10 +107,8 @@ public:
                              const uint8_t* const* planes, const int64_t* lens, int n_planes,
                              std::string& err);
 
-    // Async unbuffered writeback of a full aligned super-page to SSD.
-    bool write_superpage_async(int layer, int32_t sp_id, const void* src_aligned, std::string& err);
+    // Flush all dirty resident superpages to SSD and wait for every writeback completion.
     bool flush_dirty(std::string& err);
-    bool drain_writes(std::string& err);
 
     // Prefill Tail Warm-up & Sink/Local/Tail pin protection.
     bool warm_from_prefill(int layer, const int32_t* tail_blocks, int n_blocks, std::string& err);
@@ -114,6 +120,8 @@ public:
 
     KvSsdStats stats() const;
     void reset_stats();
+    // True if an unrecoverable I/O failure quarantined this tier (subsequent operations fail fast).
+    bool is_quarantined() const;
 
     // True while any thread is inside a blocking DirectFile IOCP wait.
     static bool io_waiting();
