@@ -1,6 +1,9 @@
 # Contributing to ONEMU
 
-**AI assistance is welcome. The contributor is responsible for understanding every changed line and providing real verification evidence.**
+> [!NOTE]
+> **Reference Implementation / Best-Effort Only:** ONEMU is published as a personal experimental & reference implementation under the MIT License with **no guarantee of active maintenance, issue triage, or pull request review**. If you want to build on this work, **forking or upstreaming pieces directly into [Strata](https://github.com/Niko1221/Strata) or your own engine is strongly encouraged!**
+
+**AI assistance is welcome. If you do open an issue or PR, you are responsible for understanding every changed line and providing real verification evidence.**
 
 ONEMU (*On-demand NVMe-enabled Memory Unification*) builds a bit-exact 3-tier NVMe KV cache (`VRAM (Tier 1) -> Host RAM Cache (Tier 2) -> NVMe (Tier 3)`) on top of [Strata](https://github.com/Niko1221/Strata).
 
