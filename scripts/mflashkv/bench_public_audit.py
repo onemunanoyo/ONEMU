@@ -1,4 +1,4 @@
-"""Externally auditable public-dataset benchmark runner for Jimoto-no-MFlashKV.
+"""Externally auditable public-dataset benchmark runner for ONEMU (On-demand NVMe-enabled Memory Unification).
 
 Architecture terminology: VRAM (Tier 1) -> Host RAM Cache (Tier 2) -> NVMe (Tier 3).
 
@@ -1119,7 +1119,7 @@ def run_scale_1m(args: argparse.Namespace, tok: Tokenizer, hw: dict[str, Any], s
 
 def main() -> None:
     repo_root = Path(__file__).resolve().parents[2]
-    ap = argparse.ArgumentParser(description="Auditable public-dataset benchmark runner for MFlashKV")
+    ap = argparse.ArgumentParser(description="Auditable public-dataset benchmark runner for ONEMU")
     ap.add_argument(
         "--suite",
         choices=["lossless_256k", "practical_256k", "spec0_baselines", "sweep_256k", "scale_1m", "overnight_remaining", "all"],

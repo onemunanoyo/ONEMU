@@ -130,7 +130,7 @@ node_modules/
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
 
-# Jimoto-no-MFlashKV local build & NVMe KV cache files
+# ONEMU local build & NVMe KV cache files
 /build-cuda/
 /build-kv-ssd-test/
 *.kv

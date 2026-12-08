@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  One-command Windows build script for Jimoto-no-MFlashKV (Strata + 3-tier NVMe KV cache).
+  One-command Windows build script for ONEMU (On-demand NVMe-enabled Memory Unification).
 
 .DESCRIPTION
   Auto-detects Visual Studio 2022 (BuildTools / Community / Professional / Enterprise) and CUDA Toolkit,
