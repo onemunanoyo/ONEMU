@@ -16,22 +16,22 @@
 
 ## Part 1: Externally Auditable Public Benchmarks (MRCR & BABILong)
 
-### 1.1 262K KV-Lossless A/B Proof (`--kv-tier ram` vs `--kv-tier ssd`, Forced 4× NVMe Overflow)
+### 1.1 ~256K Generated-Token A/B Observations (`--kv-tier ram` vs `--kv-tier ssd`, Forced 4× NVMe Overflow)
 
-Fixed `--expert-cache 512`, `--pcie-frac 0`, `STRATA_ADAPT_FETCH=0`, `STRATA_PREFILL_CPU_SHARE=0`, greedy (`temp=0`), `RAM Cache = 512 MiB` (vs 2.03 GiB full K8V4 KV → 4× overflow), `STRATA_KV_SSD_VERIFY=1` (64-bit FNV-1a CRC on every NVMe write/read/RMW):
+Fixed `--expert-cache 512`, `--pcie-frac 0`, `STRATA_ADAPT_FETCH=0`, `STRATA_PREFILL_CPU_SHARE=0`, greedy (`temp=0`), `RAM Cache = 512 MiB` (vs 2.03 GiB full K8V4 KV → 4× overflow), `STRATA_KV_SSD_VERIFY=1` (64-bit FNV-1a checksum on every NVMe write/read/RMW):
 
-| Public Dataset (Pinned HF Revision) | Prompt Tok | RAM vs SSD Token Parity | RAM / SSD Decode | Score (RAM / SSD) | CRC Errors | Decode RAM Hit | Total NVMe R / W |
+| Public Dataset (Pinned HF Revision) | Prompt Tok | RAM vs SSD Token Parity | RAM / SSD Decode | Score (RAM / SSD) | Checksum Errors | Decode RAM Hit | Total NVMe R / W |
 |---|---:|---|---:|---:|---:|---:|---|
-| `openai/mrcr` (`2needle_0.parquet` #3, `f4c69fae7cf8`) | 242,383 | **100% BIT-EXACT (341/341)** | 14.91 / **18.09 tok/s** | 1.0000 / 1.0000 | **0** | 76.0% | 32.25 GB R / 2.02 GB W |
-| `RMT-team/babilong` (`qa1/256k.json` #0, `ee0d588794c7`) | 255,190 | **100% BIT-EXACT (14/14)** | 13.83 / 9.04 tok/s | 1.0000 / 1.0000 | **0** | 58.1% | 34.24 GB R / 2.12 GB W |
+| `openai/mrcr` (`2needle_0.parquet` #3, `f4c69fae7cf8`) | 242,383 | **Identical generated IDs (341/341)** | 14.91 / **18.09 tok/s** | 1.0000 / 1.0000 | **0** | 76.0% | 32.25 GB R / 2.02 GB W |
+| `RMT-team/babilong` (`qa1/256k.json` #0, `ee0d588794c7`) | 255,190 | **Identical generated IDs (14/14)** | 13.83 / 9.04 tok/s | 1.0000 / 1.0000 | **0** | 58.1% | 34.24 GB R / 2.12 GB W |
 
-> On MRCR 242K, offloading 1.53 GiB of KV from Host RAM to NVMe frees host memory pressure for MoE experts, making `--kv-tier ssd` **+21.3% faster** than `--kv-tier ram` while producing the exact same 341 tokens bit-for-bit.
+> On these two samples the generated IDs matched. MRCR SSD decode was faster in this run, whereas BABILong SSD decode was slower; both SSD runs had longer total wall time than their RAM counterparts. This is not a general performance or bytewise KV equivalence proof.
 
 ### 1.2 Multi-Seed Practical Evaluation (`seeds 40..44`), MTP-OFF Baselines & ~1M Scale
 
-Fixed sampling (`temp=0.6, top_p=0.95, top_k=20`), 5 seeds via `--prompt-cache 2` instant `RESUME`:
+Fixed sampling (`temp=0.6, top_p=0.95, top_k=20`); counts are repeated seeds for a single sample, not conventional pass@k or dataset-wide accuracy. Later seeds may reuse the prompt cache. Local harness grading and heuristic follow-up labels are not independent quality validation.
 
-| Suite | Dataset Sample | Mode | pass@5 | Score Med [Min–Max] | Prefill (cold) | Decode Med [Min–Max] | Step P50/P95/P99 | Decode RAM Hit |
+| Suite | Dataset Sample | Mode | Passing seeds / total | Score Med [Min–Max] | Prefill (cold) | Decode Med [Min–Max] | Step P50/P95/P99 | Decode RAM Hit |
 |---|---|---|---|---|---:|---|---|---:|
 | **64K Practical** | `openai/mrcr` #301 (64,368 tok) | `mtp_on_spec3` | **5/5** | 1.0000 [1.0000–1.0000] | 1,533.8 tok/s | **71.33** [68.50–73.74] tok/s | 153.8 / 175.5 / 178.6 ms | 73.3% |
 | **64K MTP-OFF** | `openai/mrcr` #301 (64,368 tok) | `mtp_off_spec2_suffix`* | **5/5** | 1.0000 [1.0000–1.0000] | 1,611.7 tok/s | **64.80** [58.02–66.29] tok/s | 47.8 / 107.7 / 133.8 ms | 88.3% |
@@ -40,8 +40,8 @@ Fixed sampling (`temp=0.6, top_p=0.95, top_k=20`), 5 seeds via `--prompt-cache 2
 | **~1M Scale** | `openai/mrcr` #108 (994,974 tok) | `1m_ssd_auto_mtp_on`† | 0/5† | 0.0798 [0.0239–0.3041]† | 145.7 tok/s | **12.13** [8.83–17.45] tok/s | 185.6 / 373.4 / 436.1 ms | 53.6% |
 
 - **262K 4-Turn Continuous Conversation** (`242.7K–243.0K ctx`): Turns 2–4 all **PASS** with **1,486–1,502 ms TTFT**, **16.60–23.29 tok/s** decode, **69.6%–75.9% RAM Hit**, and **2.62–4.40 GB** NVMe read per turn.
-- `*` Strata's native IQ pack requires `--spec >= 2` (rejecting `--spec 0`). MTP-OFF baselines disable MTP and extended lookup (`--spec 2 --lookup-max-t 0`, no `--mtp`) and transparently report `Drafts Acc/Off` in [`AUDIT_REPORT.md`](../bench/mflashkv_audit/AUDIT_REPORT.md).
-- `†` At **994,974 tokens** (5,006 turns, YaRN 4×), 1× cold prefill (`8,028.26 GB R / 9.25 GB W`) + 5-seed instant `RESUME 994,969` (`<0.4 s`, `13.4–17.5 GB R/seed`) completed with **0 OOM / 0 crashes**. The model recalled the exact 10-char random prefix (`jwxu3zu301`), play title (`The Mysterious Gloves`), and opening scene, then paraphrased later sections of the 625-tok play (YaRN-4× extrapolation limit of the 262K-native base model, separate from ONEMU storage fidelity).
+- `*` Strata's native IQ pack requires `--spec >= 2` (rejecting `--spec 0`). MTP-OFF baselines disable MTP and extended lookup (`--spec 2 --lookup-max-t 0`, no `--mtp`) and transparently report `Drafts Acc/Off` in [`AUDIT_REPORT.md`](../bench/mflashkv_audit/AUDIT_REPORT.md). Width-2 suffix drafts remain enabled; prefill and expert-cache settings also differ, so these are not isolated MTP ablations.
+- `†` The 1M results are a capacity demonstration: one cold prefill (~114 min, ~8.03 TB logical NVMe reads), followed by four prompt-cache resumes of the same sample. Recorded score threshold (0.85): 0/5; median 0.0798. No matched RAM-only ~1M quality baseline is available; the cause of the low score has not been isolated.
 
 ### 1.3 262K Host RAM Cache Capacity Sweep (`256 / 512 / 1024 / 2048 MiB`, MRCR 242K, MTP ON)
 
@@ -56,9 +56,9 @@ Fixed sampling (`temp=0.6, top_p=0.95, top_k=20`), 5 seeds via `--prompt-cache 2
 
 ## Part 2: Synthetic Throughput Scaling & Head-to-Head Curves
 
-Identical prompts (`128` generated tokens), `--kv k8v4`, `--kv-resident 4096`, `--prefill 512`:
+Synthetic prompts (`128` generated tokens); cache budgets and expert slots differ across configurations. The 1M RAM run did not reach comparable 1M depth, `--kv k8v4`, `--kv-resident 4096`, `--prefill 512`:
 
-### 2.1 Head-to-Head: Stock Strata (`--kv-tier ram`) vs ONEMU (`--kv-tier ssd`)
+### 2.1 Configuration observations: Stock Strata (`--kv-tier ram`) vs ONEMU (`--kv-tier ssd`)
 
 | Configuration | `--max-context` | Host RAM Cache | MoE RAM Arena | VRAM Expert Slots | Depth 64 | Depth 65K | Depth 131K | Depth 262K |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -126,7 +126,7 @@ python .\scripts\mflashkv\bench_1m_curve.py `
   --mtp ".\mtp-rt-dec7-iq4nl" `
   --kv k8v4 --l2-mb 2048 --depths 64 65536 131072 262144
 
-# 4. Forced-thrash bit-exact parity + FNV-1a CRC test:
+# 4. Forced-thrash generated-token parity + FNV-1a checksum test:
 python .\scripts\mflashkv\test_parity.py `
   --exe .\build-cuda\strata.exe `
   --pack "path\to\strata-pack-dir" `
