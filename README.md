@@ -1,10 +1,13 @@
 # ONEMU — On-demand NVMe-enabled Memory Unification
 
+**English** | [日本語 (README.ja.md)](README.ja.md)
+
 **Bit-exact 3-tier NVMe KV cache (`VRAM (Tier 1) -> Host RAM Cache (Tier 2) -> NVMe (Tier 3)`) built on [Strata](https://github.com/Niko1221/Strata), running 35B MoE (`Qwen4-35B-A3B`) at up to 1M context (`ctx=1,048,576`) with K8V4 + MTP on an 8 GB VRAM GPU.** *(Formerly `Jimoto-no-MFlashKV`.)*
 
 [Architecture](docs/ONEMU_ARCHITECTURE.md) · [Full Benchmarks](docs/BENCHMARKS.md) · [Public Audit Report](bench/mflashkv_audit/AUDIT_REPORT.md) · [Quick Start](#quick-start-windows--cuda) · [Contributing](.github/CONTRIBUTING.md)
 
-> 🇯🇵 **日本語概要**: **ONEMU**（*On-demand NVMe-enabled Memory Unification*）は、RTX 5060（8 GB VRAM）＋ 32 GB RAM の一般的なコンシューマ PC で、35B MoE モデルを **フル 1M コンテキスト（`1,048,000` トークン完走）・高精度 K8V4 KV キャッシュ・MTP 投機デコード有効** のまま **RAM 版と 100% ビット完全一致** で動かすための 3 階層 NVMe KV ページャです。
+> [!NOTE]
+> **Reference Implementation / No Maintenance Guarantee:** ONEMU is published as a personal experimental & reference implementation **as-is** under the MIT License. Ongoing maintenance, user support, and responses to issues or pull requests are **not guaranteed** (best-effort only). Forks, derivative projects, and upstream adoption (including into Strata or other engines) are warmly welcomed!
 
 ---
 
