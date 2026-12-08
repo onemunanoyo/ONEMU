@@ -1,30 +1,30 @@
-**The title must start with its area: [Engine], [GUI], [TUI], [Benchmark], [Docs] or [Other], for example "[Engine] fix decode stop on long prompts" or "[GUI] keep the model list after a tab switch".**
+**The title must start with its area: [Engine], [Benchmark], [Docs], [GUI], [TUI] or [Other], for example "[Engine] fix(kv-ssd): reject short NVMe writes".**
 
 <!--
-Read CONTRIBUTING.md first. Lead with the problem and the result, not a file-by-file list.
+Read .github/CONTRIBUTING.md first. Lead with the problem and the result, not a file-by-file list.
 Placeholders below are not test results: replace them with what you observed, or write "none".
 -->
 
 ## Problem and result
-<!-- What triggered this change. How it behaves before and after. -->
+<!-- What triggered this change. How ONEMU behaves before and after. -->
 
 ## Related discussion
-<!-- The issue URL and the maintainer's agreement on scope, when the change needs one (features, refactors, defaults). Write "none" if not applicable. -->
+<!-- Linked issue URL (e.g. Fixes #123), or "none" if not applicable. -->
 
 ## Approach
-<!-- Why this fix. Compatibility effects. Keep unrelated cleanup out of the PR. -->
+<!-- Why this approach. Note any compatibility effects on --kv-tier, --kv-cache-mb, or STRATA_* flags. -->
 
 ## Validation
-<!-- Exact commands, the revision and the environment tested, what you saw. Keep the three lists apart. -->
+<!-- Exact commands, commit/environment tested, and observed outcomes. Keep the three lists apart. -->
 
 **Passed:**
-<!-- command, revision/environment, observed result, log -->
+<!-- e.g. .\scripts\mflashkv\build_windows.ps1 -UnitTestOnly (Suites 1-7 PASS), test_parity.py (256/256 bit-exact, 0 CRC errors) -->
 
 **Failed:**
 <!-- command and failure, or "none observed" -->
 
 **Not run:**
-<!-- check, why, and what stays unverified (for example CUDA, HIP, SYCL or Metal builds you could not do) -->
+<!-- check, reason, and what remains unverified (e.g. Linux native hardware test, CUDA build) -->
 
 ## Limits
-<!-- Known limitations or remaining work. -->
+<!-- Known limitations or follow-up work. -->

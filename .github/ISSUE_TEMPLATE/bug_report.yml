@@ -1,13 +1,13 @@
 name: Bug report
-description: Something in Strata doesn't work as documented
+description: Something in ONEMU doesn't work as documented
 title: "[Area] "
 labels: ["bug"]
 body:
   - type: markdown
     value: |
-      Thanks for the report. Please read [CONTRIBUTING.md](https://github.com/Niko1221/Strata/blob/main/.github/CONTRIBUTING.md) first.
+      Thanks for the report. Please read [CONTRIBUTING.md](https://github.com/onemunanoyo/ONEMU/blob/main/.github/CONTRIBUTING.md) first.
 
-      Search the [open and closed issues](https://github.com/Niko1221/Strata/issues?q=is%3Aissue) first: this may already be tracked, and new evidence belongs in that thread.
+      Search the [open and closed issues](https://github.com/onemunanoyo/ONEMU/issues?q=is%3Aissue) first: this may already be tracked, and new evidence belongs in that thread.
 
       Write only what you saw. Do not guess at steps, errors, hardware or severity.
 
@@ -64,25 +64,25 @@ body:
   - type: input
     id: version
     attributes:
-      label: Strata version
-      description: "In the app: Settings > About. In the Terminal: `strata --version`. From source: the About tab of the web page, or `engine` in `GET /v1/status`, or the git commit."
-      placeholder: "Strata 0.2.28 · engine 0.1.74"
+      label: ONEMU commit / engine version
+      description: "Git commit SHA (from `git rev-parse --short HEAD`) and Strata engine version if available."
+      placeholder: "968bf20 · engine 0.1.75.2"
     validations:
       required: true
   - type: input
     id: hardware
     attributes:
       label: Graphics card, memory and system
-      description: The card and its VRAM, the RAM of the PC, and the operating system.
-      placeholder: "RTX 5070 12 GB · 64 GB RAM · Windows 11"
+      description: The GPU & VRAM, system RAM, NVMe drive, and OS.
+      placeholder: "RTX 5060 8 GB · 32 GB RAM · Gen4 NVMe · Windows 11"
     validations:
       required: true
   - type: input
     id: model
     attributes:
       label: Model, size and settings
-      description: The model and size you started, the context, and whether pictures were on. Write what is relevant.
-      placeholder: "Qwen3.8-Flash-Next IQ2_XS · 128K context · pictures on"
+      description: The model, quantization, context length, `--kv`, `--kv-tier`, `--kv-cache-mb`, and whether MTP was enabled.
+      placeholder: "Qwen4-35B-A3B UD-Q4_K_XL · 1M context · --kv k8v4 --kv-tier ssd --kv-cache-mb auto"
     validations:
       required: false
   - type: textarea
@@ -98,4 +98,4 @@ body:
     value: |
       A couple of extras that help a lot:
 
-      - Check the [troubleshooting page](https://github.com/Niko1221/Strata/blob/main/docs/TROUBLESHOOTING.md) first, many reports are already solved there.
+      - Check the [ONEMU Architecture](https://github.com/onemunanoyo/ONEMU/blob/main/docs/ONEMU_ARCHITECTURE.md) and [troubleshooting page](https://github.com/onemunanoyo/ONEMU/blob/main/docs/TROUBLESHOOTING.md) first.
