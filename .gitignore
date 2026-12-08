@@ -12,6 +12,8 @@ engine/bench/micro/*.txt
 build*/
 pack/
 logs/
+!bench/mflashkv_audit/logs/
+!bench/mflashkv_audit/logs/*.log
 __pycache__/
 .pytest_cache/
 *.pyc
