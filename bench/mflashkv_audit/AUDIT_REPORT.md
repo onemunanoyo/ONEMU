@@ -18,6 +18,10 @@
 | `python` | `3.14.2` |
 | `repo_git_sha` | `f6620c1c178a22928eaded7609e9548af1cb0c89c0a525237ec8a6e2c206ff90` |
 | `strata_engine` | `0.1.75.2` |
+| `base_model_hf` | `onemunanoyo/Qwen4-35B-A3B-Abliterated-GGUF` (`UD-Q4_K_XL`) |
+| `model_gguf_size` | `33.75 GiB` total (`23.02 GiB` trunk + `10.73 GiB` PLE; runtime `22.47 GiB` trunk / `19.92 GiB` MoE arena + `10.73 GiB` mmap PLE) |
+| `mtp_draft_head` | `unsloth/Qwen4-35B-A3B-GGUF` latest `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (`1.87 GiB`, Dec 7 update) packed as Strata `IQ4_NL` (`542 MiB` VRAM) |
+| `kv_precision` | `K8V4` (`--kv k8v4`, `--kv-resident 4096`) |
 
 ### Public Dataset Manifest
 

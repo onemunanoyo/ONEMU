@@ -17,7 +17,9 @@
 
 **ONEMU** は、**VRAM (Tier 1)**・容量制限付き **Host RAM Cache (Tier 2, Exact-LRU)**・**非バッファ DirectFile NVMe (Tier 3)** を、近似なしの Block-Major（AoS）スーパーページで統合管理します。MoE エキスパートを 100% RAM 常駐のまま維持しつつ、`--kv-tier ram` と **100% ビット完全一致** な出力を実現します。
 
-### 主な実測ハイライト *（RTX 5060 8 GB / 32 GB RAM / Gen4 NVMe, `Qwen4-35B-A3B` K8V4）*
+### 主な実測ハイライト
+
+> **検証構成:** RTX 5060 (8 GB VRAM) / 32 GB RAM / Gen4 NVMe · **[`onemunanoyo/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/onemunanoyo/Qwen4-35B-A3B-Abliterated-GGUF)（`UD-Q4_K_XL`, GGUF 合計 `33.75 GiB`：`23.02 GiB` 本体 + `10.73 GiB` PLE / MoE アリーナ `19.92 GiB`）** の MTP を最新（Dec 7 更新版 Unsloth `Q8_0` `1.87 GiB` → Strata `IQ4_NL` 化 `542 MiB` VRAM）へ差し替えた構成 · `--kv k8v4`（1M 時 `8.12 GiB`）。
 
 | ベンチマーク | 結果 | 補足 |
 |---|---|---|
@@ -76,9 +78,9 @@ cd ONEMU
 .\scripts\mflashkv\build_windows.ps1 -UnitTestOnly
 ```
 
-### 2. （任意）Unsloth MTP ドラフトヘッドを `iq4_nl` 化
+### 2. （任意）最新 Unsloth MTP ドラフトヘッドを `iq4_nl` 化
 
-`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` を `iq4_nl` 形式に変換すると、MTP の VRAM 使用量が **929 MiB → 543 MiB** に削減され、1M コンテキスト時の VRAM エキスパートスロットを +386 MiB 増やせます：
+[`onemunanoyo/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/onemunanoyo/Qwen4-35B-A3B-Abliterated-GGUF)（`UD-Q4_K_XL`）の MTP を、[`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) の最新 Dec 7 更新版 `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`（`1.87 GiB`）に更新して `iq4_nl` 形式へパックすると、MTP の VRAM 使用量が **929 MiB → 542 MiB** に削減され、1M コンテキスト時の VRAM エキスパートスロットを +387 MiB 増やせます：
 
 ```powershell
 hf download unsloth/Qwen4-35B-A3B-GGUF MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --local-dir .\mtp-download
